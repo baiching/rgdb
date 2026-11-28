@@ -28,7 +28,7 @@ struct BufferDesc {
 };
 
 struct Lru {
-  BufferDesc buffer[rgdb_config_cacheBufferSz];
+  BufferDesc buffer[rgdb_config_cacheTotalSlots];
   size_t clockHand;
   void *arena;
 };
@@ -45,7 +45,7 @@ BufferDesc *lruGetDescription(Lru *pool, int buf_id);
 
 /* Page data for a resident page, or NULL. Bumps ref_bit. */
 void *lruRead (Lru *pool, BufferTag *tag);
-void *lruWrite(Lru *pool, const BufferTag *tag); /* marks dirty */
+void* lruWrite(Lru *pool, BufferTag *tag); /* marks dirty */
 
 /* ---- eviction ----
  * it implement's the clock page replacement algorithm

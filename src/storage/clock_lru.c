@@ -3,6 +3,7 @@
 #include "common/logger.h"
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,10 +25,12 @@ static int64_t refBitOf(const BufferDesc* b) {
 static BufferDesc* clockNextVictim(Lru* pool) {
     size_t i;
 
-    for (i = 0; i < (size_t)rgdb_config_cacheBufferSz * 2; i++) {
+    /* TODO: to check if the page is pinned */
+
+    for (i = 0; i < (size_t)rgdb_config_cacheTotalSlots * 2; i++) {
         BufferDesc* b = &pool->buffer[pool->clockHand];
 
-        pool->clockHand = (pool->clockHand + 1) % (size_t)rgdb_config_cacheBufferSz;
+        pool->clockHand = (pool->clockHand + 1) % (size_t)rgdb_config_cacheTotalSlots;
 
         if (!b->is_valid)
             return b;
@@ -102,7 +105,7 @@ static BufferDesc* allocFrame(Lru* pool, BufferTag* tag) {
     return b;
 }
 
-Lru *ruInit(void) {
+Lru *lruInit(void) {
 
   Lru *pool = calloc(1, sizeof(*pool));
 
@@ -119,7 +122,7 @@ Lru *ruInit(void) {
 
   memset(pool->arena, 0, arena_size);
 
-  for (int i = 0; i < rgdb_config_cacheBufferSz; i++) {
+  for (int i = 0; i < rgdb_config_cacheTotalSlots; i++) {
 
     pool->buffer[i].buf_id = i;
     pool->buffer[i].data = (uint8_t *)pool->arena + (size_t)i * rgdb_config_pageSize;
@@ -141,7 +144,7 @@ int lruDestroy(Lru *pool) {
 
   /* cleaning up pages individually */
   /*
-  for (int i = 0; i < rgdb_config_cacheBufferSz; i++){
+  for (int i = 0; i < rgdb_config_cacheTotalSlots; i++){
     free(pool->buffer[i].data);
   }
   */
@@ -158,7 +161,7 @@ int lruLookUp(Lru *pool, BufferTag *tag) {
     return -1;
   }
 
-  for (int i = 0; i < rgdb_config_cacheBufferSz; i++) {
+  for (int i = 0; i < rgdb_config_cacheTotalSlots; i++) {
     BufferDesc *b = &pool->buffer[i];
 
     if (b->is_valid && b->tag.relNode == tag->relNode &&
@@ -173,7 +176,7 @@ int lruLookUp(Lru *pool, BufferTag *tag) {
 BufferDesc* lruGetDesciption(Lru* pool, int buf_id) {
     if (pool == NULL) return NULL;
 
-    if (buf_id < 0 || buf_id >= rgdb_config_cacheBufferSz)
+    if (buf_id < 0 || buf_id >= rgdb_config_cacheTotalSlots)
     {
         return NULL;
     }
@@ -217,7 +220,7 @@ void* lruRead(Lru* pool, BufferTag* tag) {
     return b->data;
 }
 
-void* lruWrite(Lru* pool, BufferTag* tag) {
+void *lruWrite(Lru* pool, BufferTag* tag) {
     BufferDesc* b;
     int buf_id;
 
@@ -241,7 +244,9 @@ void* lruWrite(Lru* pool, BufferTag* tag) {
 
     b->is_dirty = true;
     setRefBit(b, 1);
-    return b->data;
+    return b;
+}
+
 int lruEvict(Lru* pool) {
     BufferDesc* victim;
 
@@ -276,6 +281,7 @@ void lruFlush(Lru* pool, int buf_id) {
 
     (void)flushFrame(&pool->buffer[buf_id]);
 }
+
 void lruFlush_all(Lru* pool) {
     int i;
 
@@ -296,12 +302,12 @@ void lruInvalidate(Lru* pool, int buf_id) {
     if (pool == NULL) {
         LOG("Pool is empty. lruInValidate failed.\n");
         return;
-}
+    }
 
     if (buf_id < 0 || buf_id >= rgdb_config_cacheTotalSlots) {
         LOG("wrong buffer id. lruInValidate failed.\n");
         return;
-}
+    }
 
     b = &pool->buffer[buf_id];
 
