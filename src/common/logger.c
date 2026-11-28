@@ -6,7 +6,6 @@
 #include <time.h>
 
 #ifndef LOG_LINE_MAX
-
 #define LOG_LINE_MAX 1024	/* longest line limit */
 
 #endif // !LOG_LINE_MAX
@@ -20,7 +19,7 @@ static struct tm *localtime_r(const time_t *t, struct tm *out)
 
 #endif
 
-void log_msg(const char* file, int line, const char* fmt, ...) {
+void log_msg(const char* file, int line, const char* func, const char* fmt, ...) {
     char ts[20] = "0000-00-00 00:00:00";
     time_t now = time(NULL);
     struct tm tm_info;
@@ -29,7 +28,7 @@ void log_msg(const char* file, int line, const char* fmt, ...) {
 
     /* Build the whole line in one buffer */
     char buf[LOG_LINE_MAX];
-    int n = snprintf(buf, sizeof buf, "[TRACE] %s  %s:%d  ", ts, file, line);
+    int n = snprintf(buf, sizeof buf, "[TRACE] %s  %s:%d [%s]  ", ts, file, line, func);
 
     if (n < 0) return;
     size_t used = 0;
