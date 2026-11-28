@@ -276,6 +276,17 @@ void lruFlush(Lru* pool, int buf_id) {
 
     (void)flushFrame(&pool->buffer[buf_id]);
 }
+void lruFlush_all(Lru* pool) {
+    int i;
+
+    if (pool == NULL)
+        return;
+
+    for (i = 0; i < rgdb_config_cacheTotalSlots; i++) {
+        if (flushFrame(&pool->buffer[i]) != 0)
+            LOG("clock_lru: flush_all skipped a frame");
+    }
+}
 }
 }
 
