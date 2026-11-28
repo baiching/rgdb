@@ -242,5 +242,31 @@ void* lruWrite(Lru* pool, BufferTag* tag) {
     b->is_dirty = true;
     setRefBit(b, 1);
     return b->data;
+int lruEvict(Lru* pool) {
+    BufferDesc* victim;
+
+    if (pool == NULL) {
+        LOG("lruEvict::lru is empty.\n");
+        return -1;
+    }
+
+    victim = clockNextVictim(pool);
+    if (victim == NULL) {
+        LOG("lruEvict::No Cache hits, no victims found.\n");
+        return -1;
+    }
+
+    /* dirty victim must reach disk before it is reused */
+    if (victim->is_valid && victim->is_dirty && flushFrame(victim) != 0) {
+        LOG("lruEvict::Flushing failed.\n");
+        return -1;
+    }
+
+    resetFrame(victim);
+    return 0;
+}
+
+}
+}
 }
 
