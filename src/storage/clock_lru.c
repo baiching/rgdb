@@ -266,6 +266,15 @@ int lruEvict(Lru* pool) {
     return 0;
 }
 
+/* Just skeletons */
+void lruFlush(Lru* pool, int buf_id) {
+    if (pool == NULL)
+        return;
+
+    if (buf_id < 0 || buf_id >= rgdb_config_cacheTotalSlots)
+        return;
+
+    (void)flushFrame(&pool->buffer[buf_id]);
 }
 }
 }
