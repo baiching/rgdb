@@ -287,6 +287,29 @@ void lruFlush_all(Lru* pool) {
             LOG("clock_lru: flush_all skipped a frame");
     }
 }
-}
+
+/* ---------- */
+
+void lruInvalidate(Lru* pool, int buf_id) {
+    BufferDesc* b;
+
+    if (pool == NULL) {
+        LOG("Pool is empty. lruInValidate failed.\n");
+        return;
 }
 
+    if (buf_id < 0 || buf_id >= rgdb_config_cacheTotalSlots) {
+        LOG("wrong buffer id. lruInValidate failed.\n");
+        return;
+}
+
+    b = &pool->buffer[buf_id];
+
+    /* never silently drop dirty data */
+    if (b->is_valid && b->is_dirty && flushFrame(b) != 0) {
+        LOG("Flushing failed. lruInValidate failed.\n");
+        return;
+    }
+
+    resetFrame(b);
+}
