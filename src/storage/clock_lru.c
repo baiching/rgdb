@@ -313,3 +313,40 @@ void lruInvalidate(Lru* pool, int buf_id) {
 
     resetFrame(b);
 }
+
+void lruInvalidateAll(Lru* pool) {
+    if (pool == NULL) {
+        LOG("lruInvalidateAll::Pool is NULL.\n");
+        return;
+    }
+
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++)
+        lruInvalidate(pool, i);
+    LOG("lruInvalidateAll::Pool is Completely cleaned.\n");
+}
+
+void lruPrintPool(const Lru* pool) {
+    int i;
+
+    if (pool == NULL) {
+        fprintf(stderr, "clock_lru: <null pool>\n");
+        return;
+    }
+
+    fprintf(stderr,
+        "clock_lru: %d frames, clockHand=%zu\n",
+        (int)BUFFER_POOL_SIZE, pool->clockHand);
+
+    for (i = 0; i < BUFFER_POOL_SIZE; i++) {
+        const BufferDesc* b = &pool->buffer[i];
+
+        fprintf(stderr,
+            "  [%d] valid=%d dirty=%d ref=%lld tag=(rel=%llu, blk=%llu)\n",
+            b->buf_id,
+            (int)b->is_valid,
+            (int)b->is_dirty,
+            (long long)refBitOf(b),
+            (unsigned long long)b->tag.relNode,
+            (unsigned long long)b->tag.blockNum);
+    }
+}
