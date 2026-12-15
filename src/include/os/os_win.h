@@ -1,12 +1,12 @@
 /* To work with windows machine */
-#ifndef OS_WIN_HH
-#define OS_WIN_HH
+#ifndef OS_WIN_H
+#define OS_WIN_H
 
 #if !defined(_WIN32)
 #error "os_win.h is for windows builds only"
 #endif // !defined(_WIN32)
 
-#include "os.h"
+#include "os/os.h"
 
 /* Returns the Windows VFS instance (name "win32").
  * Files opened through it are preallocated by the caller: allocate a buffer of
@@ -21,5 +21,5 @@ const os_vfs* os_win_vfs(void);
 
 
 
-#endif // !OS_WIN_HH
+#endif // !OS_WIN_H
 

@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* Default Linux VFS. Name: "unix". */
+/* Default Linux VFS. Name: "unix-linux". */
 const os_vfs* os_linux_vfs(void);
 
 #ifdef __cplusplus

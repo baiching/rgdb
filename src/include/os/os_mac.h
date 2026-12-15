@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* Default macOS VFS. Name: "unix". */
+/* Default macOS VFS. Name: "unix-mac". */
 const os_vfs* os_mac_vfs(void);
 
 #ifdef __cplusplus
