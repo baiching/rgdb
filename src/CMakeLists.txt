@@ -49,6 +49,7 @@ target_sources(rgdb_headers INTERFACE
   "${headers}/data_structures/safe_map.h"
   "${headers}/storage/page_allocator.h"
   "${headers}/storage/mwal.h"
+  "${headers}/storage/bplustree/bptree.h"
   "${headers}/storage/clock_lru.h"
   "${headers}/storage/pageCache.h"
   "${headers}/storage/pageCacheHelper.h"
