@@ -9,7 +9,7 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
-#define OS_POSIX_VFS_NAME   "unix"
+#define OS_POSIX_VFS_NAME   "unix-mac"
 #define OS_POSIX_VFS_GETTER os_mac_vfs
 #define OS_POSIX_ST_MTIME   st_mtimespec
 

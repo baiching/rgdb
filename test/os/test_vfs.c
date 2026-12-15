@@ -59,6 +59,10 @@ static void test_basic_io(const os_vfs* vfs, const char* path) {
     CHECK_ERR(file->methods->read(file, buf, sizeof(buf), 0), 5);
     CHECK(memcmp(buf, "hello", 5) == 0);
 
+    /* Zero-length I/O succeeds without touching the file. */
+    CHECK_ERR(file->methods->read(file, buf, 0, 0), 0);
+    CHECK_ERR(file->methods->write(file, "x", 0, 0), 0);
+
     /* EOF read. */
     CHECK_ERR(file->methods->read(file, buf, sizeof(buf), 100), 0);
 
@@ -77,13 +81,17 @@ static void test_basic_io(const os_vfs* vfs, const char* path) {
     CHECK_ERR(vfs->open(vfs, path, file, OS_OPEN_READONLY, &flags), OS_OK);
     CHECK(flags == OS_OPEN_READONLY);
     CHECK_ERR(file->methods->read(file, buf, 5, 0), 5);
-    /* Writing to a read-only handle fails with EBADF on both POSIX and
-     * Windows, which maps to OS_ERROR - any negative result is correct. */
-    {
-        int wrc = file->methods->write(file, "x", 1, 0);
-        CHECK(wrc < 0);
-    }
+    /* Writing / truncating through a read-only handle is OS_READONLY. */
+    CHECK_ERR(file->methods->write(file, "x", 1, 0), OS_READONLY);
+    CHECK_ERR(file->methods->truncate(file, 1), OS_READONLY);
     CHECK_ERR(file->methods->close(file), OS_OK);
+    CHECK_ERR(file->methods->close(file), OS_OK);   /* Idempotent. */
+    CHECK_ERR(file->methods->read(file, buf, 1, 0), OS_ERROR);
+
+    /* Open flag combinations are validated identically on every backend. */
+    CHECK_ERR(vfs->open(vfs, path, file, 0, &flags), OS_INVAL);
+    CHECK_ERR(vfs->open(vfs, path, file, OS_OPEN_READONLY | OS_OPEN_READWRITE, &flags), OS_INVAL);
+    CHECK_ERR(vfs->open(vfs, path, file, OS_OPEN_READONLY | OS_OPEN_EXCLUSIVE, &flags), OS_INVAL);
 
     /* Open of a missing file must fail. */
     CHECK_ERR(vfs->open(vfs, "definitely_missing_file_xyz", file, OS_OPEN_READONLY, &flags),
@@ -188,7 +196,7 @@ static void test_paths_and_dirs(const os_vfs* vfs, const char* tmp_dir) {
     /* full_pathname resolves relative paths and truncates safely. */
     CHECK_ERR(vfs->full_pathname(vfs, "relative/path.txt", (int)sizeof(full), full), OS_OK);
     CHECK(full[0] != '\0');
-    CHECK_ERR(vfs->full_pathname(vfs, "some/path", 2, full), OS_ERROR);
+    CHECK_ERR(vfs->full_pathname(vfs, "some/path", 2, full), OS_INVAL);
 
     /* Absolute (even nonexistent) paths must not get a cwd prepended. */
     {
@@ -253,6 +261,13 @@ int main(void) {
 
     CHECK(vfs != NULL);
     CHECK(vfs->name != NULL);
+#if defined(_WIN32)
+    CHECK(strcmp(vfs->name, "win32") == 0);
+#elif defined(__APPLE__)
+    CHECK(strcmp(vfs->name, "unix-mac") == 0);
+#else
+    CHECK(strcmp(vfs->name, "unix-linux") == 0);
+#endif
     printf("vfs: %s\n", vfs->name);
 
     /* Time + sleep. */
