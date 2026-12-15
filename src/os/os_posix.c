@@ -82,6 +82,7 @@ static int os_errno_to_os(int e) {
         case EEXIST:   return OS_EXISTS;
         case ENOTDIR:  return OS_NOTDIR;
         case EISDIR:   return OS_ISDIR;
+        case ENAMETOOLONG: return OS_INVAL;
         case ENOSPC:   return OS_NOSPC;
         case ENOMEM:   return OS_NOMEM;
         case EINVAL:   return OS_INVAL;
@@ -105,39 +106,35 @@ static void posix_fill_flock(struct flock* fl, off_t off, off_t len, short type)
 #if defined(F_OFD_SETLK) && OS_POSIX_USE_OFD
 /* Applies a nonblocking setlk/unlock with a consistent lock kind. Lock and
  * unlock MUST use the same namespace, so the OFD-vs-classic choice is made
- * once per process and never flips back: the first call tries F_OFD_SETLK,
+ * once per handle and never flips back: the first call tries F_OFD_SETLK,
  * and only if the kernel/filesystem rejects it (EINVAL/ENOSYS, e.g. old
- * kernels or NFS) does the process permanently fall back to F_SETLK. */
-static int posix_setlk(int fd, struct flock* fl) {
-    static volatile int use_ofd = -1;   /* -1 unknown, 1 OFD, 0 classic */
-    int u = use_ofd;
-
-    if (u < 0) {
-        if (fcntl(fd, F_OFD_SETLK, fl) == 0) {
-            use_ofd = 1;
+ * kernels or NFS) does that handle permanently fall back to F_SETLK. */
+static int posix_setlk(posix_file* p, struct flock* fl) {
+    if (p->use_ofd < 0) {
+        if (fcntl(p->fd, F_OFD_SETLK, fl) == 0) {
+            p->use_ofd = 1;
             return 0;
         }
         if (errno != EINVAL && errno != ENOSYS) return -1;   /* real failure */
-        use_ofd = 0;   /* fall through to the classic path below */
-        u = 0;
+        p->use_ofd = 0;   /* fall through to the classic path below */
     }
-    return (fcntl(fd, u == 1 ? F_OFD_SETLK : F_SETLK, fl) == 0) ? 0 : -1;
+    return (fcntl(p->fd, p->use_ofd ? F_OFD_SETLK : F_SETLK, fl) == 0) ? 0 : -1;
 }
 #else
-static int posix_setlk(int fd, struct flock* fl) {
-    return (fcntl(fd, F_SETLK, fl) == 0) ? 0 : -1;
+static int posix_setlk(posix_file* p, struct flock* fl) {
+    return (fcntl(p->fd, F_SETLK, fl) == 0) ? 0 : -1;
 }
 #endif
 
 /* Nonblocking byte-range lock; on contention retries every 1ms for up to
  * wait_ms ms. 0 on success, -1 on failure. */
-static int posix_lock_region(int fd, off_t off, off_t len, short type, int wait_ms) {
+static int posix_lock_region(posix_file* p, off_t off, off_t len, short type, int wait_ms) {
     struct timespec ts = { 0, 1000 * 1000 };   /* 1ms */
     struct flock fl;
     posix_fill_flock(&fl, off, len, type);
 
     for (int i = 0;; i++) {
-        if (posix_setlk(fd, &fl) == 0) return 0;
+        if (posix_setlk(p, &fl) == 0) return 0;
         if (errno != EACCES && errno != EAGAIN) return -1;   /* real failure */
         if (wait_ms <= 0 || i >= wait_ms) return -1;         /* contention */
         nanosleep(&ts, NULL);
@@ -145,10 +142,10 @@ static int posix_lock_region(int fd, off_t off, off_t len, short type, int wait_
 }
 
 /* Releases [off, off+len). 0 on success, -1 on failure. */
-static int posix_unlock_region(int fd, off_t off, off_t len) {
+static int posix_unlock_region(posix_file* p, off_t off, off_t len) {
     struct flock fl;
     posix_fill_flock(&fl, off, len, F_UNLCK);
-    return posix_setlk(fd, &fl);
+    return posix_setlk(p, &fl);
 }
 
 /* ------------------------------------------------------------- posix helpers */
@@ -285,6 +282,7 @@ static int posix_safe_close(int fd) {
 static int posix_file_close(os_file* file) {
     posix_file* p = (posix_file*)file;
     if (p == NULL) return OS_ERROR;
+    if (p->fd < 0) return OS_OK;   /* Already closed. */
 
     posix_file_unlock(file, OS_LOCK_NONE);   /* Drop any held locks. */
     int rc = posix_safe_close(p->fd);
@@ -299,7 +297,9 @@ static int posix_file_close(os_file* file) {
  * negative OS_* code. Short reads only happen at end of file. */
 static int posix_file_read(os_file* file, void* buf, int amount, int64_t offset) {
     posix_file* p = (posix_file*)file;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (buf == NULL || amount < 0 || offset < 0) return OS_ERROR;
+    if (amount == 0) return 0;
 
     ssize_t n = posix_pread(p->fd, buf, (size_t)amount, (off_t)offset);
     if (n < 0) return os_errno_to_os(errno);
@@ -310,7 +310,10 @@ static int posix_file_read(os_file* file, void* buf, int amount, int64_t offset)
  * Returns bytes written or a negative OS_* code. */
 static int posix_file_write(os_file* file, const void* buf, int amount, int64_t offset) {
     posix_file* p = (posix_file*)file;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (buf == NULL || amount < 0 || offset < 0) return OS_ERROR;
+    if (!p->writable) return OS_READONLY;
+    if (amount == 0) return 0;
 
     ssize_t n = posix_pwrite_full(p->fd, buf, (size_t)amount, (off_t)offset);
     if (n < 0) return os_errno_to_os(errno);
@@ -319,7 +322,9 @@ static int posix_file_write(os_file* file, const void* buf, int amount, int64_t 
 
 static int posix_file_truncate(os_file* file, int64_t size) {
     posix_file* p = (posix_file*)file;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (size < 0) return OS_ERROR;
+    if (!p->writable) return OS_READONLY;
     if (ftruncate(p->fd, (off_t)size) != 0) return os_errno_to_os(errno);
     return OS_OK;
 }
@@ -327,6 +332,7 @@ static int posix_file_truncate(os_file* file, int64_t size) {
 static int posix_file_sync(os_file* file, int flags) {
     posix_file* p = (posix_file*)file;
     int rc;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (flags & OS_SYNC_DATAONLY) {
         rc = os_platform_sync_dataonly(p->fd);
     } else {
@@ -345,7 +351,7 @@ static int posix_file_sync(os_file* file, int flags) {
 static int posix_file_file_size(os_file* file, int64_t* out_size) {
     posix_file* p = (posix_file*)file;
     struct stat st;
-    if (out_size == NULL) return OS_ERROR;
+    if (p == NULL || p->fd < 0 || out_size == NULL) return OS_ERROR;
     if (fstat(p->fd, &st) != 0) return os_errno_to_os(errno);
     *out_size = (int64_t)st.st_size;
     return OS_OK;
@@ -354,7 +360,7 @@ static int posix_file_file_size(os_file* file, int64_t* out_size) {
 static int posix_file_file_info(os_file* file, os_file_info* out_info) {
     posix_file* p = (posix_file*)file;
     struct stat st;
-    if (out_info == NULL) return OS_ERROR;
+    if (p == NULL || p->fd < 0 || out_info == NULL) return OS_ERROR;
     if (fstat(p->fd, &st) != 0) return os_errno_to_os(errno);
     posix_fill_file_info(&st, out_info);
     return OS_OK;
@@ -365,6 +371,7 @@ static int posix_file_file_info(os_file* file, os_file_info* out_info) {
  * OS_OK, OS_BUSY if another holder blocks us, or OS_ERROR on misuse. */
 static int posix_file_lock(os_file* file, int lock_type) {
     posix_file* p = (posix_file*)file;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (lock_type <= OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_ERROR;
     if (p->lock_type >= lock_type) return OS_OK;   /* Already held. */
 
@@ -374,25 +381,25 @@ static int posix_file_lock(os_file* file, int lock_type) {
              * keep a write lock on it, so this fails fast instead of
              * blocking, preventing readers from starving a writer that is
              * waiting to upgrade. */
-            if (posix_lock_region(p->fd, (off_t)OS_LOCK_PENDING_BYTE, 1,
+            if (posix_lock_region(p, (off_t)OS_LOCK_PENDING_BYTE, 1,
                                   F_RDLCK, 0) != 0) {
                 return OS_BUSY;
             }
             /* Wait out any EXCLUSIVE holder of the region. */
-            if (posix_lock_region(p->fd, (off_t)OS_LOCK_SHARED_FIRST,
+            if (posix_lock_region(p, (off_t)OS_LOCK_SHARED_FIRST,
                                   (off_t)OS_LOCK_SHARED_SIZE, F_RDLCK,
                                   POSIX_LOCK_TIMEOUT_MS) != 0) {
-                posix_unlock_region(p->fd, (off_t)OS_LOCK_PENDING_BYTE, 1);
+                posix_unlock_region(p, (off_t)OS_LOCK_PENDING_BYTE, 1);
                 return OS_BUSY;
             }
             /* Probe released; the region read lock now protects us. */
-            posix_unlock_region(p->fd, (off_t)OS_LOCK_PENDING_BYTE, 1);
+            posix_unlock_region(p, (off_t)OS_LOCK_PENDING_BYTE, 1);
             p->lock_type = OS_LOCK_SHARED;
             return OS_OK;
 
         case OS_LOCK_RESERVED:
             if (p->lock_type != OS_LOCK_SHARED) return OS_ERROR;
-            if (posix_lock_region(p->fd, (off_t)OS_LOCK_RESERVED_BYTE, 1, F_WRLCK, 0) != 0) {
+            if (posix_lock_region(p, (off_t)OS_LOCK_RESERVED_BYTE, 1, F_WRLCK, 0) != 0) {
                 return OS_BUSY;   /* Another writer already reserved. */
             }
             p->lock_type = OS_LOCK_RESERVED;
@@ -400,7 +407,7 @@ static int posix_file_lock(os_file* file, int lock_type) {
 
         case OS_LOCK_PENDING:
             if (p->lock_type < OS_LOCK_RESERVED) return OS_ERROR;
-            if (posix_lock_region(p->fd, (off_t)OS_LOCK_PENDING_BYTE, 1, F_WRLCK, 0) != 0) {
+            if (posix_lock_region(p, (off_t)OS_LOCK_PENDING_BYTE, 1, F_WRLCK, 0) != 0) {
                 return OS_BUSY;   /* Someone else is upgrading. */
             }
             p->lock_type = OS_LOCK_PENDING;
@@ -411,7 +418,7 @@ static int posix_file_lock(os_file* file, int lock_type) {
             /* POSIX locks are per-process: taking F_WRLCK over our own shared
              * range replaces it directly. Failure leaves our existing locks
              * untouched, so no rollback is needed. */
-            if (posix_lock_region(p->fd, (off_t)OS_LOCK_SHARED_FIRST,
+            if (posix_lock_region(p, (off_t)OS_LOCK_SHARED_FIRST,
                                   (off_t)OS_LOCK_SHARED_SIZE, F_WRLCK, 0) != 0) {
                 return OS_BUSY;   /* Other processes still hold shared locks. */
             }
@@ -425,6 +432,7 @@ static int posix_file_lock(os_file* file, int lock_type) {
  * (unlock(NONE) = release everything). OS_OK, OS_BUSY or OS_ERROR. */
 static int posix_file_unlock(os_file* file, int lock_type) {
     posix_file* p = (posix_file*)file;
+    if (p == NULL || p->fd < 0) return OS_ERROR;
     if (lock_type < OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_ERROR;
     if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) return OS_OK;
 
@@ -433,11 +441,11 @@ static int posix_file_unlock(os_file* file, int lock_type) {
     /* EXCLUSIVE: drop the region write lock; every lower level still holds
      * SHARED, so re-acquire our shared read lock on the way down. */
     if (had == OS_LOCK_EXCLUSIVE) {
-        if (posix_unlock_region(p->fd, (off_t)OS_LOCK_SHARED_FIRST,
+        if (posix_unlock_region(p, (off_t)OS_LOCK_SHARED_FIRST,
                                 (off_t)OS_LOCK_SHARED_SIZE) != 0) {
             return OS_ERROR;
         }
-        if (posix_lock_region(p->fd, (off_t)OS_LOCK_SHARED_FIRST,
+        if (posix_lock_region(p, (off_t)OS_LOCK_SHARED_FIRST,
                               (off_t)OS_LOCK_SHARED_SIZE, F_RDLCK,
                               POSIX_LOCK_TIMEOUT_MS) != 0) {
             p->lock_type = OS_LOCK_NONE;
@@ -447,15 +455,15 @@ static int posix_file_unlock(os_file* file, int lock_type) {
 
     /* Release bytes above the requested level. */
     if (had >= OS_LOCK_PENDING && lock_type < OS_LOCK_PENDING) {
-        if (posix_unlock_region(p->fd, (off_t)OS_LOCK_PENDING_BYTE, 1) != 0) return OS_ERROR;
+        if (posix_unlock_region(p, (off_t)OS_LOCK_PENDING_BYTE, 1) != 0) return OS_ERROR;
     }
     if (had >= OS_LOCK_RESERVED && lock_type < OS_LOCK_RESERVED) {
-        if (posix_unlock_region(p->fd, (off_t)OS_LOCK_RESERVED_BYTE, 1) != 0) return OS_ERROR;
+        if (posix_unlock_region(p, (off_t)OS_LOCK_RESERVED_BYTE, 1) != 0) return OS_ERROR;
     }
 
     p->lock_type = lock_type;
     if (lock_type == OS_LOCK_NONE) {
-        if (posix_unlock_region(p->fd, (off_t)OS_LOCK_SHARED_FIRST,
+        if (posix_unlock_region(p, (off_t)OS_LOCK_SHARED_FIRST,
                                 (off_t)OS_LOCK_SHARED_SIZE) != 0) {
             return OS_ERROR;
         }
@@ -482,8 +490,12 @@ static int posix_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file
     posix_file* p;
     (void)vfs;
     if (path == NULL || out_file == NULL) return OS_ERROR;
-    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0) return OS_CANTOPEN;
-    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_CANTOPEN;
+    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0 ||
+        (flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) ==
+            (OS_OPEN_READONLY | OS_OPEN_READWRITE)) return OS_INVAL;
+    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_INVAL;
+    if (flags & ~(OS_OPEN_READONLY | OS_OPEN_READWRITE | OS_OPEN_CREATE | OS_OPEN_EXCLUSIVE))
+        return OS_INVAL;
 
     int oflags = O_CLOEXEC;
     oflags |= (flags & OS_OPEN_READWRITE) ? O_RDWR : O_RDONLY;
@@ -517,6 +529,8 @@ static int posix_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file
     p->base.methods = &posix_io_methods;
     p->fd = fd;
     p->lock_type = OS_LOCK_NONE;
+    p->writable = (flags & OS_OPEN_READWRITE) != 0;
+    p->use_ofd = -1;
 
     if (out_flags) {
         *out_flags = (flags & OS_OPEN_READWRITE) ? OS_OPEN_READWRITE : OS_OPEN_READONLY;
@@ -541,14 +555,14 @@ static int posix_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
          * parent directory and REPORT failure rather than claim success. */
         char* dir = posix_abs_from_cwd(path);
         int s;
-        if (dir == NULL) return OS_IOERR;   /* Cannot verify durability. */
+        if (dir == NULL) return OS_NOMEM;   /* Cannot verify durability. */
         {
             char* slash = strrchr(dir, '/');
             if (slash != NULL && slash != dir) *slash = '\0'; else strcpy(dir, "/");
         }
         s = posix_vfs_sync_dir(vfs, dir);
         free(dir);
-        if (s != OS_OK) return OS_IOERR;
+        if (s != OS_OK) return s;
     }
     return OS_OK;
 }
@@ -569,7 +583,8 @@ static int posix_vfs_access(const os_vfs* vfs, const char* path, int flags, int*
 
     *out_res = 0;
     rc = faccessat(AT_FDCWD, path, mode, AT_EACCESS);
-    if (rc != 0 && errno != EACCES && errno != ENOENT) return os_errno_to_os(errno);
+    if (rc != 0 && errno != EACCES && errno != ENOENT && errno != ENOTDIR)
+        return os_errno_to_os(errno);
     *out_res = (rc == 0) ? 1 : 0;
     return OS_OK;
 }
@@ -592,7 +607,7 @@ static int posix_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_ou
     size_t len = strlen(abs);
     if (len + 1 > (size_t)n_out) {
         free(abs);
-        return OS_ERROR;
+        return OS_INVAL;
     }
     memcpy(z_out, abs, len + 1);
     free(abs);
@@ -610,21 +625,31 @@ static int posix_vfs_path_info(const os_vfs* vfs, const char* path, os_file_info
      * value if the check itself fails. */
     if (faccessat(AT_FDCWD, path, W_OK, AT_EACCESS) == 0) {
         out_info->is_readonly = 0;
+    } else if (errno == EACCES || errno == EPERM || errno == EROFS) {
+        out_info->is_readonly = 1;
     }
     return OS_OK;
 }
 
 static int posix_vfs_mkdir(const os_vfs* vfs, const char* path) {
+    int rc;
     (void)vfs;
     if (path == NULL) return OS_ERROR;
-    if (mkdir(path, 0755) != 0) return os_errno_to_os(errno);
+    do {
+        rc = mkdir(path, 0755);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) return os_errno_to_os(errno);
     return OS_OK;
 }
 
 static int posix_vfs_rmdir(const os_vfs* vfs, const char* path) {
+    int rc;
     (void)vfs;
     if (path == NULL) return OS_ERROR;
-    if (rmdir(path) != 0) return os_errno_to_os(errno);
+    do {
+        rc = rmdir(path);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) return os_errno_to_os(errno);
     return OS_OK;
 }
 
@@ -661,8 +686,10 @@ static int posix_vfs_sleep(const os_vfs* vfs, int microseconds) {
 
     ts.tv_sec = (time_t)(microseconds / 1000000);
     ts.tv_nsec = (long)(microseconds % 1000000) * 1000;
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
-        /* interrupted: nanosleep refilled ts with the remainder */
+    if (microseconds == 0) return OS_OK;
+    while (nanosleep(&ts, &ts) != 0) {
+        if (errno == EINTR) continue;   /* nanosleep refilled ts with the remainder */
+        return os_errno_to_os(errno);
     }
     return OS_OK;
 }
