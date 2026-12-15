@@ -57,6 +57,8 @@ typedef struct posix_file {
     os_file base;        /* Must be the first field (see struct os_file). */
     int fd;              /* File descriptor returned by open(). */
     int lock_type;       /* Highest OS_LOCK_* level currently held. */
+    int writable;        /* Opened with OS_OPEN_READWRITE. */
+    int use_ofd;         /* -1 unknown, 1 OFD locks, 0 classic locks. */
 } posix_file;
 
 /* Maximum time (ms) to wait out contention on the shared region. */
