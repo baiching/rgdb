@@ -32,7 +32,8 @@ typedef struct os_file_info os_file_info;
 #define    OS_NOSPC     -12   /* No space left on device */
 #define    OS_INVAL     -13   /* Invalid argument */
 
-/* Open flags (passed to vfs->open) */
+/* Open flags (passed to vfs->open). Exactly one of READONLY / READWRITE is
+ * required; EXCLUSIVE requires CREATE. Invalid combinations return OS_INVAL. */
 #define    OS_OPEN_READONLY     0x01
 #define    OS_OPEN_READWRITE    0x02
 #define    OS_OPEN_CREATE       0x04
@@ -67,7 +68,8 @@ typedef struct os_file_info os_file_info;
 #define    OS_LOCK_SHARED_SIZE      0x3FFFFFFFLL
 
 /* Snapshot of file / path metadata (filled by file->methods->file_info and
- * vfs->path_info). */
+ * vfs->path_info). is_readonly reflects the effective / ACL result for
+ * path_info where the platform supports it, otherwise the stored attribute. */
 struct os_file_info {
     int64_t size;         /* Bytes (0 for directories). */
     int64_t mtime_ms;     /* Last modification time, unix epoch milliseconds. */
