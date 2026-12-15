@@ -140,6 +140,7 @@ typedef struct win_file {
     os_file base;        /* Must be the first field (see struct os_file). */
     HANDLE h;            /* Native handle returned by CreateFileW. */
     int lock_type;       /* Highest OS_LOCK_* level currently held. */
+    int writable;        /* Opened with OS_OPEN_READWRITE. */
 } win_file;
 
 /* Lock byte layout (offsets from the start of the file). */
@@ -297,6 +298,7 @@ static int win_file_write(os_file* file, const void* buf, int amount, int64_t of
 
     if (p == NULL || p->h == NULL) return OS_ERROR;
     if (buf == NULL || amount < 0 || offset < 0) return OS_ERROR;
+    if (!p->writable) return OS_READONLY;
     if (amount == 0) return 0;
 
     while (written < amount) {
@@ -319,6 +321,7 @@ static int win_file_truncate(os_file* file, int64_t size) {
 
     if (p == NULL || p->h == NULL) return OS_ERROR;
     if (size < 0) return OS_ERROR;
+    if (!p->writable) return OS_READONLY;
 
     /* Save current file pointer to restore after truncate. */
     li.QuadPart = 0;
@@ -535,8 +538,12 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
 
     (void)vfs;
     if (path == NULL || out_file == NULL) return OS_ERROR;
-    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0) return OS_CANTOPEN;
-    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_CANTOPEN;
+    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0 ||
+        (flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) ==
+            (OS_OPEN_READONLY | OS_OPEN_READWRITE)) return OS_INVAL;
+    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_INVAL;
+    if (flags & ~(OS_OPEN_READONLY | OS_OPEN_READWRITE | OS_OPEN_CREATE | OS_OPEN_EXCLUSIVE))
+        return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
     if (wpath == NULL) return OS_NOMEM;
@@ -597,6 +604,7 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
     p->base.methods = &win_io_methods;
     p->h = h;
     p->lock_type = OS_LOCK_NONE;
+    p->writable = (flags & OS_OPEN_READWRITE) != 0;
 
     if (out_flags) {
         *out_flags = (flags & OS_OPEN_READWRITE) ? OS_OPEN_READWRITE : OS_OPEN_READONLY;
@@ -636,28 +644,30 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
             size_t parent_len = (size_t)(last_sep - wpath);
             if (parent_len > 0) {
                 wparent = (wchar_t*)malloc((parent_len + 1) * sizeof(wchar_t));
-                if (wparent != NULL) {
-                    memcpy(wparent, wpath, parent_len * sizeof(wchar_t));
-                    wparent[parent_len] = L'\0';
-
-                    /* Open parent directory with FILE_FLAG_BACKUP_SEMANTICS
-                     * and flush it. */
-                    HANDLE hdir = CreateFileW(wparent, GENERIC_WRITE,
-                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                              NULL, OPEN_EXISTING,
-                                              FILE_FLAG_BACKUP_SEMANTICS, NULL);
-                    if (hdir != INVALID_HANDLE_VALUE) {
-                        if (!FlushFileBuffers(hdir)) {
-                            saved_err = GetLastError();
-                            CloseHandle(hdir);
-                            free(wparent);
-                            free(wpath);
-                            return win32_err_to_os(saved_err);
-                        }
-                        CloseHandle(hdir);
-                    }
-                    free(wparent);
+                if (wparent == NULL) {
+                    free(wpath);
+                    return OS_NOMEM;
                 }
+                memcpy(wparent, wpath, parent_len * sizeof(wchar_t));
+                wparent[parent_len] = L'\0';
+
+                /* Open parent directory with FILE_FLAG_BACKUP_SEMANTICS
+                 * and flush it. */
+                HANDLE hdir = CreateFileW(wparent, GENERIC_WRITE,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          NULL, OPEN_EXISTING,
+                                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                if (hdir != INVALID_HANDLE_VALUE) {
+                    if (!FlushFileBuffers(hdir)) {
+                        saved_err = GetLastError();
+                        CloseHandle(hdir);
+                        free(wparent);
+                        free(wpath);
+                        return win32_err_to_os(saved_err);
+                    }
+                    CloseHandle(hdir);
+                }
+                free(wparent);
             }
         }
     }
@@ -847,7 +857,7 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
     free(wpath);
     if (copied == 0 || copied >= need) {
         free(wfull);
-        return OS_ERROR;
+        return OS_INVAL;
     }
 
     utf8 = wide_to_utf8(wfull, &len);
@@ -856,7 +866,7 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
 
     if (len + 1 > n_out) {
         free(utf8);
-        return OS_ERROR;
+        return OS_INVAL;
     }
     memcpy(z_out, utf8, (size_t)len + 1);
     free(utf8);
@@ -889,7 +899,7 @@ static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
 static int win_vfs_sleep(const os_vfs* vfs, int microseconds) {
     (void)vfs;
     if (microseconds < 0) return OS_ERROR;
-    Sleep((DWORD)(microseconds / 1000));
+    if (microseconds > 0) Sleep((DWORD)((microseconds + 999) / 1000));
     return OS_OK;
 }
 
