@@ -3,9 +3,30 @@ set(headers "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 add_subdirectory(storage)
 
+# ---------------------------------------------------------------------------
+# os : the platform VFS backend.
+#
+# os_default.c is always built; it dispatches os_default_vfs() to the
+# platform entry point selected by the preprocessor. The backend sources are
+# per-platform: os_win.c on Windows, os_mac.c on Apple, os_linux.c on other
+# Unix. os_posix.c is NOT listed anywhere - it is #included by os_linux.c /
+# os_mac.c after they define their platform hooks.
+# ---------------------------------------------------------------------------
+add_library(os STATIC "os/os_default.c")
+
+if(WIN32)
+  target_sources(os PRIVATE "os/os_win.c")
+elseif(APPLE)
+  target_sources(os PRIVATE "os/os_mac.c")
+else()
+  target_sources(os PRIVATE "os/os_linux.c")
+endif()
+
+target_include_directories(os PUBLIC "$<BUILD_INTERFACE:${headers}>" "$<INSTALL_INTERFACE:${INSTALL_INCLUDE_DIR}>")
+
 add_executable(rgdb "rgdb.c" "common/logger.c" "common/tinycthread.c")
 
-target_link_libraries(rgdb PRIVATE storage)
+target_link_libraries(rgdb PRIVATE storage os)
 
 target_sources(rgdb
   PUBLIC
@@ -41,6 +62,10 @@ target_sources(rgdb_headers INTERFACE
   "${headers}/common/c89atomic.h"
   "${headers}/common/c89thread.h"
   "${headers}/common/tinycthread.h"
+  "${headers}/os/os.h"
+  "${headers}/os/os_win.h"
+  "${headers}/os/os_linux.h"
+  "${headers}/os/os_mac.h"
   "${headers}/data_structures/safe_map.h"
   "${headers}/storage/page_allocator.h"
   "${headers}/storage/mwal.h"

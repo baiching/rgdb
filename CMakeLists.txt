@@ -51,3 +51,25 @@ else()
   target_compile_options(rgdb PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+
+# ---------------------------------------------------------------------------
+# VFS smoke test: portable, includes only os/os.h, so the same source builds
+# the win32 backend on Windows and the unix backends elsewhere.
+# ---------------------------------------------------------------------------
+if(RGDB_BUILD_TESTS)
+  add_executable(test_vfs test/os/test_vfs.c)
+  target_link_libraries(test_vfs PRIVATE os rgdb_headers)
+  set_target_properties(test_vfs PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  if(MSVC)
+    target_compile_options(test_vfs PRIVATE /W4 /std:c11)
+    target_compile_definitions(test_vfs PRIVATE _CRT_SECURE_NO_WARNINGS)
+  elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+    target_compile_options(test_vfs PRIVATE -fno-ms-compatibility -std=c11)
+  else()
+    target_compile_options(test_vfs PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
