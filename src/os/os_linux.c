@@ -11,7 +11,7 @@
 #define _GNU_SOURCE
 #endif
 #define OS_POSIX_USE_OFD    1   /* OFD locks: per-open(), like Win32 handles */
-#define OS_POSIX_VFS_NAME   "unix"
+#define OS_POSIX_VFS_NAME   "unix-linux"
 #define OS_POSIX_VFS_GETTER os_linux_vfs
 #define OS_POSIX_ST_MTIME   st_mtim
 
