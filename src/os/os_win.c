@@ -1,13 +1,20 @@
 /*
  * os_win.c - native Win32 backend for the os/ VFS module.
  *
+ * Paths cross this boundary as UTF-8 and are converted to UTF-16 for Win32
+ * calls. File objects are caller-owned storage; this backend keeps only the
+ * native handle, lock state, and writable flag in them. A few assert() calls
+ * below document low-level preconditions and key lock-state invariants; they
+ * are compiled out in release builds (NDEBUG).
  */
 #include "os/os_win.h"
+#include "common/logger.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
 
+#include <assert.h>   /* assert (compiled out with NDEBUG) */
 #include <stdlib.h>   /* malloc, free */
 #include <string.h>   /* memset, memcpy, strlen, strcmp */
 #include <wchar.h>    /* wcslen */
@@ -17,10 +24,8 @@
 
 #define S_ISDIR(m) (((m) & FILE_ATTRIBUTE_DIRECTORY) != 0)
 
-/* ========================================================================== */
-/*                          UTF-8 <-> UTF-16 helpers                          */
-/* ========================================================================== */
 
+/* Allocates a NUL-terminated UTF-8 copy of wide. */
 static char* wide_to_utf8(const wchar_t* wide, int* out_len) {
     int wide_len, utf8_len, written;
     char* utf8;
@@ -69,6 +74,7 @@ static char* wide_to_utf8(const wchar_t* wide, int* out_len) {
     return utf8;
 }
 
+/* Allocates a NUL-terminated UTF-16 copy of utf8.  */
 static wchar_t* utf8_to_wide(const char* utf8, int* out_len) {
     int utf8_len, wide_len, written;
     wchar_t* wide;
@@ -140,19 +146,16 @@ typedef struct win_file {
     os_file base;        /* Must be the first field (see struct os_file). */
     HANDLE h;            /* Native handle returned by CreateFileW. */
     int lock_type;       /* Highest OS_LOCK_* level currently held. */
+    int writable;        /* Opened with OS_OPEN_READWRITE. */
 } win_file;
 
-/* Lock byte layout (offsets from the start of the file). */
-#define WIN_PENDING_BYTE    0x40000000LL                    /* 1 GiB */
-#define WIN_RESERVED_BYTE   (WIN_PENDING_BYTE + 1)
-#define WIN_SHARED_FIRST    (WIN_PENDING_BYTE + 2)
-#define WIN_SHARED_SIZE     0x3FFFFFFFLL                    /* ~1 GiB region */
+/* Lock byte layout is the shared OS_LOCK_* layout from os.h. */
 
 /* Maximum time (ms) to wait out contention on the shared region. */
 #define WIN_LOCK_TIMEOUT_MS 1000
 
 /* Maps Win32 error codes (captured immediately after a failed call) to the
- * OS_* code family. */
+ * OS_* code family. Unmapped errors become OS_ERROR; 0 maps to OS_OK. */
 static int win32_err_to_os(DWORD err) {
     switch (err) {
         case 0:                       return OS_OK;
@@ -162,11 +165,11 @@ static int win32_err_to_os(DWORD err) {
         case ERROR_WRITE_PROTECT:     return OS_READONLY;
         case ERROR_FILE_EXISTS:
         case ERROR_ALREADY_EXISTS:    return OS_EXISTS;
-        case 179 /* ERROR_NOT_A_DIRECTORY, missing from some SDK headers */:
-                                      return OS_NOTDIR;
         case ERROR_DIRECTORY:
         case ERROR_INVALID_NAME:
-        case ERROR_INVALID_PARAMETER: return OS_INVAL;
+        case ERROR_INVALID_PARAMETER:
+        case ERROR_NO_UNICODE_TRANSLATION:
+                                      return OS_INVAL;
         case ERROR_DISK_FULL:         return OS_NOSPC;
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY:       return OS_NOMEM;
@@ -180,7 +183,55 @@ static int win32_err_to_os(DWORD err) {
     }
 }
 
-/* FILETIME (100ns ticks since 1601) -> unix epoch milliseconds. */
+/* Returns 1 if wpath itself or one of its components is an existing
+ * non-directory entry. Used to distinguish a missing path from a path blocked
+ * by a regular file on Windows, which reports ERROR_PATH_NOT_FOUND (or, for
+ * RemoveDirectoryW on a file, ERROR_DIRECTORY) rather than ENOTDIR. */
+static int win_path_hits_nondir(const wchar_t* wpath) {
+    size_t len, i;
+    wchar_t* prefix;
+    int hit = 0;
+
+    len = wcslen(wpath);
+    prefix = (wchar_t*)malloc((len + 1) * sizeof(wchar_t));
+    if (prefix == NULL) return 0;
+    memcpy(prefix, wpath, (len + 1) * sizeof(wchar_t));
+
+    for (i = 0; i <= len; i++) {
+        if (i == len || prefix[i] == L'\\' || prefix[i] == L'/') {
+            wchar_t sep = prefix[i];
+            if (i > 0) {
+                DWORD attrs;
+                prefix[i] = L'\0';
+                attrs = GetFileAttributesW(prefix);
+                prefix[i] = sep;
+                if (attrs != INVALID_FILE_ATTRIBUTES &&
+                    !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    hit = 1;
+                    break;
+                }
+            }
+            if (i == len) break;
+        }
+    }
+    free(prefix);
+    return hit;
+}
+
+/* Maps a failed path operation's Win32 error to OS_*, refining ambiguous
+ * path-not-found/non-directory errors when an existing file blocks the path. */
+static int win_path_err_to_os(const wchar_t* wpath, DWORD err) {
+    if ((err == ERROR_PATH_NOT_FOUND || err == ERROR_DIRECTORY) &&
+        win_path_hits_nondir(wpath)) {
+        return OS_NOTDIR;
+    }
+    return win32_err_to_os(err);
+}
+
+/* Defined later; used by parent-directory resolution. */
+static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path);
+
+/* FILETIME (100ns ticks since 1601) -> Unix epoch milliseconds. */
 static int64_t win_filetime_to_unix_ms(const FILETIME* ft) {
     ULARGE_INTEGER u;
     u.LowPart = ft->dwLowDateTime;
@@ -188,18 +239,25 @@ static int64_t win_filetime_to_unix_ms(const FILETIME* ft) {
     return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000);
 }
 
-/* Fills os_file_info from GetFileAttributesExW data. NOTE: is_readonly uses
- * the FILE_ATTRIBUTE_READONLY bit; NTFS ACLs are not consulted (checking
- * them would require the security APIs, outside this module's scope). */
-static void win_attrs_to_file_info(const WIN32_FILE_ATTRIBUTE_DATA* fad,
-                                   os_file_info* out_info) {
-    out_info->size = ((int64_t)fad->nFileSizeHigh << 32) | (int64_t)fad->nFileSizeLow;
-    out_info->mtime_ms = win_filetime_to_unix_ms(&fad->ftLastWriteTime);
-    out_info->is_dir = (fad->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-    out_info->is_readonly = (fad->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+/* Fills os_file_info from open-handle metadata. NOTE: is_readonly uses the
+ * FILE_ATTRIBUTE_READONLY bit; NTFS ACLs are not consulted (checking them
+ * would require the security APIs, outside this module's scope). */
+static void win_bh_to_file_info(const BY_HANDLE_FILE_INFORMATION* bh,
+                                os_file_info* out_info) {
+    int is_dir = (bh->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+    out_info->size = is_dir ? 0
+                            : (((int64_t)bh->nFileSizeHigh << 32) |
+                               (int64_t)bh->nFileSizeLow);
+    out_info->mtime_ms = win_filetime_to_unix_ms(&bh->ftLastWriteTime);
+    out_info->is_dir = is_dir;
+    out_info->is_readonly = (bh->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
 }
 
+/* Initialises an OVERLAPPED for synchronous positional I/O at off. Win32
+ * requires a zeroed OVERLAPPED (apart from the offset) for each operation. */
 static void ov_setup(OVERLAPPED* ov, int64_t off) {
+    assert(ov != NULL);
+    assert(off >= 0);
     memset(ov, 0, sizeof(*ov));
     ov->Offset = (DWORD)((uint64_t)off & 0xFFFFFFFF);
     ov->OffsetHigh = (DWORD)((uint64_t)off >> 32);
@@ -207,14 +265,22 @@ static void ov_setup(OVERLAPPED* ov, int64_t off) {
 
 /* Locks [off, off+len). exclusive=0 -> shared lock, else exclusive.
  * Fails immediately (LOCKFILE_FAIL_IMMEDIATELY); on lock-violation it retries
- * every 1ms for up to wait_ms ms. Returns 0 on success, or an OS_* error
- * code on failure (OS_BUSY for contention, OS_ERROR for real failures). */
+ * with Sleep(1) until wait_ms milliseconds have elapsed. Returns OS_OK on
+ * success, or an OS_* code on failure (OS_BUSY for contention, mapped error
+ * otherwise). Note: the 64-bit length is split into Win32's low/high DWORD
+ * arguments. */
 static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, int wait_ms) {
     OVERLAPPED ov;
     DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+    ULONGLONG start_ms = GetTickCount64();
+    assert(h != NULL && h != INVALID_HANDLE_VALUE);
+    assert(off >= 0);
+    assert(len > 0);
+    assert(exclusive == 0 || exclusive == 1);
+    assert(wait_ms >= 0);
     ov_setup(&ov, off);
 
-    for (int i = 0;; i++) {
+    for (;;) {
         if (LockFileEx(h, flags, 0,
                        (DWORD)((uint64_t)len & 0xFFFFFFFF),
                        (DWORD)((uint64_t)len >> 32), &ov)) {
@@ -222,8 +288,9 @@ static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, in
         }
         DWORD err = GetLastError();
         if (err == ERROR_LOCK_VIOLATION) {
-            /* Contention: wait and retry. */
-            if (wait_ms <= 0 || i >= wait_ms) {
+            /* Contention: wait and retry until the deadline. */
+            if (wait_ms <= 0 ||
+                (GetTickCount64() - start_ms) >= (ULONGLONG)wait_ms) {
                 return OS_BUSY;
             }
             Sleep(1);
@@ -234,28 +301,40 @@ static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, in
     }
 }
 
-/* Releases [off, off+len). Returns OS_OK or an OS_* error code. */
+/* Releases [off, off+len). Returns OS_OK or an OS_* error code. Treats an
+ * already-unlocked range as success so cleanup paths are idempotent. */
 static int win_unlock_region(HANDLE h, int64_t off, int64_t len) {
     OVERLAPPED ov;
+    DWORD err;
+    assert(h != NULL && h != INVALID_HANDLE_VALUE);
+    assert(off >= 0);
+    assert(len > 0);
     ov_setup(&ov, off);
     if (UnlockFileEx(h, 0,
                      (DWORD)((uint64_t)len & 0xFFFFFFFF),
                      (DWORD)((uint64_t)len >> 32), &ov)) {
         return OS_OK;
     }
-    return win32_err_to_os(GetLastError());
+    err = GetLastError();
+    if (err == ERROR_NOT_LOCKED) return OS_OK;
+    return win32_err_to_os(err);
 }
 
 /* ---------------------------------------------------------------- io methods */
 
 static int win_file_unlock(os_file* file, int lock_type);
 
+/* Closes the native handle and releases all held locks. Idempotent: closing
+ * an already-closed file returns OS_OK. The caller-owned os_file buffer is
+ * reset to the closed state but not freed. */
 static int win_file_close(os_file* file) {
     win_file* p = (win_file*)file;
     int rc;
 
-    if (p == NULL) return OS_ERROR;
-    if (p->h == NULL) return OS_OK;   /* Already closed. */
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) {
+        return OS_OK;   /* Already closed. */
+    }
 
     /* Drop any held locks. CloseHandle also releases all locks, so failure
      * here is non-fatal for the close itself. */
@@ -275,8 +354,10 @@ static int win_file_read(os_file* file, void* buf, int amount, int64_t offset) {
     OVERLAPPED ov;
     DWORD got = 0;
 
-    if (p == NULL || p->h == NULL) return OS_ERROR;
-    if (buf == NULL || amount < 0 || offset < 0) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (buf == NULL || amount < 0 || offset < 0) return OS_INVAL;
+    if (offset > INT64_MAX - (int64_t)amount) return OS_INVAL;
     if (amount == 0) return 0;
 
     ov_setup(&ov, offset);
@@ -295,8 +376,11 @@ static int win_file_write(os_file* file, const void* buf, int amount, int64_t of
     const char* z = (const char*)buf;
     int written = 0;
 
-    if (p == NULL || p->h == NULL) return OS_ERROR;
-    if (buf == NULL || amount < 0 || offset < 0) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (buf == NULL || amount < 0 || offset < 0) return OS_INVAL;
+    if (offset > INT64_MAX - (int64_t)amount) return OS_INVAL;
+    if (!p->writable) return OS_READONLY;
     if (amount == 0) return 0;
 
     while (written < amount) {
@@ -312,53 +396,71 @@ static int win_file_write(os_file* file, const void* buf, int amount, int64_t of
     return written;
 }
 
+/* Resizes the file to size bytes. Requires a writable handle. Uses
+ * FileEndOfFileInfo so the shared file pointer is not moved. */
 static int win_file_truncate(os_file* file, int64_t size) {
     win_file* p = (win_file*)file;
-    LARGE_INTEGER li, saved_pos;
-    DWORD saved_err;
+    FILE_END_OF_FILE_INFO eof;
 
-    if (p == NULL || p->h == NULL) return OS_ERROR;
-    if (size < 0) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (size < 0) return OS_INVAL;
+    if (!p->writable) return OS_READONLY;
 
-    /* Save current file pointer to restore after truncate. */
-    li.QuadPart = 0;
-    if (!SetFilePointerEx(p->h, li, &saved_pos, FILE_CURRENT)) {
+    eof.EndOfFile.QuadPart = size;
+    if (!SetFileInformationByHandle(p->h, FileEndOfFileInfo,
+                                     &eof, sizeof(eof))) {
         return win32_err_to_os(GetLastError());
     }
-
-    li.QuadPart = size;
-    if (!SetFilePointerEx(p->h, li, NULL, FILE_BEGIN)) {
-        saved_err = GetLastError();
-        SetFilePointerEx(p->h, saved_pos, NULL, FILE_BEGIN);   /* Best-effort restore. */
-        return win32_err_to_os(saved_err);
-    }
-    if (!SetEndOfFile(p->h)) {
-        saved_err = GetLastError();
-        SetFilePointerEx(p->h, saved_pos, NULL, FILE_BEGIN);   /* Best-effort restore. */
-        return win32_err_to_os(saved_err);
-    }
-
-    /* Restore original file pointer. */
-    SetFilePointerEx(p->h, saved_pos, NULL, FILE_BEGIN);
     return OS_OK;
 }
 
-/* OS_SYNC_DATAONLY is not distinguishable on Windows: FlushFileBuffers
- * flushes data and metadata together. */
+/* Reserves FileAllocationInfo space without changing the logical EOF (the
+ * documented cross-platform preallocate contract in os.h). If size is not
+ * larger than the current logical size it succeeds as a no-op. */
+static int win_file_preallocate(os_file* file, int64_t size) {
+    win_file* p = (win_file*)file;
+    LARGE_INTEGER current;
+    FILE_ALLOCATION_INFO alloc;
+
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (size < 0) return OS_INVAL;
+    if (!p->writable) return OS_READONLY;
+    if (!GetFileSizeEx(p->h, &current)) {
+        return win32_err_to_os(GetLastError());
+    }
+    if (size <= current.QuadPart) return OS_OK;
+    alloc.AllocationSize.QuadPart = size;
+    if (!SetFileInformationByHandle(p->h, FileAllocationInfo,
+                                     &alloc, sizeof(alloc))) {
+        return win32_err_to_os(GetLastError());
+    }
+    return OS_OK;
+}
+
+/* Sync flag contract lives in os.h. OS_SYNC_DATAONLY is not distinguishable
+ * on Windows: FlushFileBuffers flushes data and metadata together, so
+ * DATAONLY is upgraded to a full sync. Unknown flag bits are OS_INVAL. */
 static int win_file_sync(os_file* file, int flags) {
     win_file* p = (win_file*)file;
-    (void)flags;
-    if (p == NULL || p->h == NULL) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (flags & ~(OS_SYNC_DATAONLY | OS_SYNC_FULL)) return OS_INVAL;
+    if (!p->writable) return OS_READONLY;
     if (!FlushFileBuffers(p->h)) {
         return win32_err_to_os(GetLastError());
     }
     return OS_OK;
 }
 
+/* Queries the current file size through the open handle. */
 static int win_file_file_size(os_file* file, int64_t* out_size) {
     win_file* p = (win_file*)file;
     LARGE_INTEGER li;
-    if (p == NULL || p->h == NULL || out_size == NULL) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (out_size == NULL) return OS_INVAL;
     if (!GetFileSizeEx(p->h, &li)) {
         return win32_err_to_os(GetLastError());
     }
@@ -366,31 +468,48 @@ static int win_file_file_size(os_file* file, int64_t* out_size) {
     return OS_OK;
 }
 
+/* Fills metadata for the open handle (size, mtime, directory/readonly bits). */
 static int win_file_file_info(os_file* file, os_file_info* out_info) {
     win_file* p = (win_file*)file;
     BY_HANDLE_FILE_INFORMATION bh;
-    if (p == NULL || p->h == NULL || out_info == NULL) return OS_ERROR;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    if (out_info == NULL) return OS_INVAL;
     if (!GetFileInformationByHandle(p->h, &bh)) {
         return win32_err_to_os(GetLastError());
     }
 
-    out_info->size = ((int64_t)bh.nFileSizeHigh << 32) | (int64_t)bh.nFileSizeLow;
-    out_info->mtime_ms = win_filetime_to_unix_ms(&bh.ftLastWriteTime);
-    out_info->is_dir = (bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-    out_info->is_readonly = (bh.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+    win_bh_to_file_info(&bh, out_info);
     return OS_OK;
+}
+
+/* Releases all three lock ranges used by this backend. Idempotent. Returns
+ * OS_OK only if every release succeeded. */
+static int win_unlock_all_locks(win_file* p) {
+    int rc_pending, rc_reserved, rc_shared;
+    rc_pending = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
+    rc_reserved = win_unlock_region(p->h, OS_LOCK_RESERVED_BYTE, 1);
+    rc_shared = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
+    if (rc_pending != OS_OK) return rc_pending;
+    if (rc_reserved != OS_OK) return rc_reserved;
+    return rc_shared;
 }
 
 /* Acquires lock_type on top of the currently held level (SQLite-style ladder:
  * SHARED -> RESERVED -> PENDING -> EXCLUSIVE, each step requires the one below).
- * OS_OK, OS_BUSY if another holder blocks us, or OS_ERROR on misuse. */
+ * Returns OS_OK, OS_BUSY on contention, a mapped OS_* error on OS failure,
+ * OS_ERROR on ladder misuse, or OS_INVAL for an invalid level. */
 static int win_file_lock(os_file* file, int lock_type) {
     win_file* p = (win_file*)file;
     int rc;
 
-    if (p == NULL || p->h == NULL) return OS_ERROR;
-    if (lock_type <= OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_ERROR;
-    if (p->lock_type >= lock_type) return OS_OK;        /* Already held. */
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    assert(p->lock_type >= OS_LOCK_NONE && p->lock_type <= OS_LOCK_EXCLUSIVE);
+    if (lock_type <= OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_INVAL;
+    if (p->lock_type >= lock_type) {
+        return OS_OK;        /* Already held. */
+    }
 
     switch (lock_type) {
         case OS_LOCK_SHARED: {
@@ -398,38 +517,39 @@ static int win_file_lock(os_file* file, int lock_type) {
              * keep a write lock on it, so this fails fast instead of
              * blocking, preventing readers from starving a writer that is
              * waiting to upgrade. */
-            rc = win_lock_region(p->h, WIN_PENDING_BYTE, 1, 0, 0);
-            if (rc != OS_OK) {
-                return (rc == OS_BUSY) ? OS_BUSY : OS_ERROR;
-            }
+            rc = win_lock_region(p->h, OS_LOCK_PENDING_BYTE, 1, 0, 0);
+            if (rc != OS_OK) return rc;
             /* Wait out any EXCLUSIVE holder of the region. */
-            rc = win_lock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE, 0,
+            rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE, 0,
                                  WIN_LOCK_TIMEOUT_MS);
             if (rc != OS_OK) {
-                win_unlock_region(p->h, WIN_PENDING_BYTE, 1);
-                return (rc == OS_BUSY) ? OS_BUSY : OS_ERROR;
+                int cleanup_rc = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
+                if (cleanup_rc != OS_OK) return OS_ERROR;
+                return rc;
             }
             /* Probe released; the region read lock now protects us. */
-            win_unlock_region(p->h, WIN_PENDING_BYTE, 1);
+            rc = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
+            if (rc != OS_OK) {
+                /* Drop the region lock so we do not report success while a
+                 * stray probe/region lock remains held. */
+                (void)win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
+                return OS_ERROR;
+            }
             p->lock_type = OS_LOCK_SHARED;
             return OS_OK;
         }
 
         case OS_LOCK_RESERVED:
             if (p->lock_type != OS_LOCK_SHARED) return OS_ERROR;
-            rc = win_lock_region(p->h, WIN_RESERVED_BYTE, 1, 1, 0);
-            if (rc != OS_OK) {
-                return (rc == OS_BUSY) ? OS_BUSY : OS_ERROR;
-            }
+            rc = win_lock_region(p->h, OS_LOCK_RESERVED_BYTE, 1, 1, 0);
+            if (rc != OS_OK) return rc;
             p->lock_type = OS_LOCK_RESERVED;
             return OS_OK;
 
         case OS_LOCK_PENDING:
             if (p->lock_type < OS_LOCK_RESERVED) return OS_ERROR;
-            rc = win_lock_region(p->h, WIN_PENDING_BYTE, 1, 1, 0);
-            if (rc != OS_OK) {
-                return (rc == OS_BUSY) ? OS_BUSY : OS_ERROR;
-            }
+            rc = win_lock_region(p->h, OS_LOCK_PENDING_BYTE, 1, 1, 0);
+            if (rc != OS_OK) return rc;
             p->lock_type = OS_LOCK_PENDING;
             return OS_OK;
 
@@ -438,24 +558,30 @@ static int win_file_lock(os_file* file, int lock_type) {
             /* Drop our own shared lock (same-handle range locks cannot nest),
              * then take the whole region exclusively. We hold PENDING, so no
              * new SHARED locks can appear while we try. */
-            rc = win_unlock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE);
+            rc = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
             if (rc != OS_OK) {
-                return OS_ERROR;   /* Can't drop shared: state unchanged. */
+                return rc;   /* Can't drop shared: state unchanged. */
             }
-            rc = win_lock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE, 1, 0);
+            rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE, 1, 0);
             if (rc != OS_OK) {
                 /* Exclusive failed: re-acquire shared lock. If this also
                  * fails, we're left with no lock on the region. */
-                int reacquire_rc = win_lock_region(p->h, WIN_SHARED_FIRST,
-                                                    WIN_SHARED_SIZE, 0,
+                int reacquire_rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST,
+                                                    OS_LOCK_SHARED_SIZE, 0,
                                                     WIN_LOCK_TIMEOUT_MS);
                 if (reacquire_rc != OS_OK) {
-                    /* Catastrophic: we lost the shared lock entirely. */
-                    p->lock_type = OS_LOCK_NONE;
+                    /* We lost the shared lock entirely. Release PENDING and
+                     * RESERVED before recording NONE; only record NONE when
+                     * the OS locks actually match it. */
+                    int cleanup_rc = win_unlock_all_locks(p);
+                    if (cleanup_rc == OS_OK) {
+                        p->lock_type = OS_LOCK_NONE;
+                    }
                     return OS_ERROR;
                 }
                 /* Shared lock restored, but we're not exclusive. */
-                return (rc == OS_BUSY) ? OS_BUSY : OS_ERROR;
+                assert(p->lock_type == OS_LOCK_PENDING);
+                return rc;
             }
             p->lock_type = OS_LOCK_EXCLUSIVE;
             return OS_OK;
@@ -464,54 +590,73 @@ static int win_file_lock(os_file* file, int lock_type) {
     return OS_ERROR;   /* Unreachable. */
 }
 
-/* Downgrades to lock_type, releasing every lock level above it
- * (unlock(NONE) = release everything). OS_OK, OS_BUSY or OS_ERROR. */
+/* Downgrades to lock_type, releasing every lock level above it.
+ * unlock(NONE) releases all lock ranges regardless of recorded state, so a
+ * handle with a previously leaked lock can still be cleaned up, and only
+ * records NONE when every release succeeds. Returns OS_OK, or a mapped OS_*;
+ * a failed EXCLUSIVE->SHARED re-acquire releases all ranges and returns
+ * OS_ERROR (state NONE only if cleanup succeeded). */
 static int win_file_unlock(os_file* file, int lock_type) {
     win_file* p = (win_file*)file;
-    int rc, had;
+    int rc;
 
-    if (p == NULL || p->h == NULL) return OS_ERROR;
-    if (lock_type < OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_ERROR;
-    if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) return OS_OK;
+    if (p == NULL) return OS_INVAL;
+    if (p->h == NULL) return OS_ERROR;
+    assert(p->lock_type >= OS_LOCK_NONE && p->lock_type <= OS_LOCK_EXCLUSIVE);
+    if (lock_type < OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_INVAL;
 
-    had = p->lock_type;
+    if (lock_type == OS_LOCK_NONE) {
+        rc = win_unlock_all_locks(p);
+        if (rc != OS_OK) return rc;
+        p->lock_type = OS_LOCK_NONE;
+        return OS_OK;
+    }
+    if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) {
+        return OS_OK;
+    }
+
 
     /* EXCLUSIVE: drop the region lock; every lower level still holds SHARED,
-     * so re-acquire our shared lock on the way down. */
-    if (had == OS_LOCK_EXCLUSIVE) {
-        rc = win_unlock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE);
+     * so re-acquire our shared lock on the way down. The result is the
+     * PENDING state (region shared lock plus PENDING/RESERVED bytes). */
+    if (p->lock_type == OS_LOCK_EXCLUSIVE) {
+        rc = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
         if (rc != OS_OK) {
             /* Can't drop exclusive lock: state unchanged. */
-            return OS_ERROR;
+            return rc;
         }
         /* Re-acquire shared lock. */
-        rc = win_lock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE, 0,
+        rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE, 0,
                              WIN_LOCK_TIMEOUT_MS);
         if (rc != OS_OK) {
-            /* Catastrophic: we can't restore the shared lock. Drop to NONE. */
-            p->lock_type = OS_LOCK_NONE;
+            /* We lost the region lock entirely. Release PENDING/RESERVED (and
+             * any shared lock) before recording NONE. */
+            int cleanup_rc = win_unlock_all_locks(p);
+            if (cleanup_rc == OS_OK) {
+                p->lock_type = OS_LOCK_NONE;
+            }
             return OS_ERROR;
         }
+        p->lock_type = OS_LOCK_PENDING;
+        if (lock_type >= OS_LOCK_PENDING) return OS_OK;
     }
 
-    /* Release bytes above the requested level. */
-    if (had >= OS_LOCK_PENDING && lock_type < OS_LOCK_PENDING) {
-        rc = win_unlock_region(p->h, WIN_PENDING_BYTE, 1);
-        if (rc != OS_OK) return OS_ERROR;
+    /* Release bytes above the requested level, updating the recorded state as
+     * each individual OS unlock succeeds. */
+    if (p->lock_type == OS_LOCK_PENDING && lock_type < OS_LOCK_PENDING) {
+        rc = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
+        if (rc != OS_OK) return rc;
+        p->lock_type = OS_LOCK_RESERVED;
     }
-    if (had >= OS_LOCK_RESERVED && lock_type < OS_LOCK_RESERVED) {
-        rc = win_unlock_region(p->h, WIN_RESERVED_BYTE, 1);
-        if (rc != OS_OK) return OS_ERROR;
-    }
-
-    p->lock_type = lock_type;
-    if (lock_type == OS_LOCK_NONE) {
-        rc = win_unlock_region(p->h, WIN_SHARED_FIRST, WIN_SHARED_SIZE);
-        if (rc != OS_OK) return OS_ERROR;
+    if (p->lock_type == OS_LOCK_RESERVED && lock_type < OS_LOCK_RESERVED) {
+        rc = win_unlock_region(p->h, OS_LOCK_RESERVED_BYTE, 1);
+        if (rc != OS_OK) return rc;
+        p->lock_type = OS_LOCK_SHARED;
     }
     return OS_OK;
 }
 
+/* Vtable bound to every os_file created by this backend. */
 static const os_io_methods win_io_methods = {
     win_file_close,
     win_file_read,
@@ -521,12 +666,28 @@ static const os_io_methods win_io_methods = {
     win_file_file_size,
     win_file_file_info,
     win_file_lock,
-    win_file_unlock
+    win_file_unlock,
+    win_file_preallocate
 };
 
 /* ---------------------------------------------------------------- vfs methods */
 
-/* Caller must provide a buffer of at least vfs->os_file_size bytes as out_file. */
+/* Initialises caller-provided storage as a closed, unlocked win_file handle.
+ * Safe to call on a buffer before open so failed opens leave close() valid. */
+void os_win_init_file(os_file* file) {
+    win_file* p;
+    if (file == NULL) return;
+    p = (win_file*)file;
+    memset(p, 0, sizeof(*p));
+    p->base.methods = &win_io_methods;
+    p->h = NULL;
+    p->lock_type = OS_LOCK_NONE;
+}
+
+/* Opens or creates path and initialises out_file (caller provides a buffer of
+ * at least vfs->os_file_size bytes). out_file is reset before validation so a
+ * failed open still leaves a valid closed handle. out_flags, if non-NULL,
+ * receives the effective OS_OPEN_* flags. */
 static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, int flags, int* out_flags) {
     win_file* p;
     wchar_t* wpath;
@@ -534,12 +695,17 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
     HANDLE h;
 
     (void)vfs;
-    if (path == NULL || out_file == NULL) return OS_ERROR;
-    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0) return OS_CANTOPEN;
-    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_CANTOPEN;
+    if (out_file != NULL) os_win_init_file(out_file);
+    if (path == NULL || out_file == NULL) return OS_INVAL;
+    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0 ||
+        (flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) ==
+            (OS_OPEN_READONLY | OS_OPEN_READWRITE)) return OS_INVAL;
+    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_INVAL;
+    if (flags & ~(OS_OPEN_READONLY | OS_OPEN_READWRITE | OS_OPEN_CREATE | OS_OPEN_EXCLUSIVE))
+        return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
 
     access = (flags & OS_OPEN_READWRITE)
                  ? (GENERIC_READ | GENERIC_WRITE)
@@ -561,21 +727,20 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
                     NULL, disposition, attrs, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        free(wpath);
+        int rc;
         /* Opening a directory without FILE_FLAG_BACKUP_SEMANTICS fails with
          * ACCESS_DENIED; report it as OS_ISDIR rather than OS_PERM. */
         if (err == ERROR_ACCESS_DENIED) {
-            wpath = utf8_to_wide(path, NULL);
-            if (wpath != NULL) {
-                DWORD a = GetFileAttributesW(wpath);
+            DWORD a = GetFileAttributesW(wpath);
+            if (a != INVALID_FILE_ATTRIBUTES &&
+                (a & FILE_ATTRIBUTE_DIRECTORY)) {
                 free(wpath);
-                if (a != INVALID_FILE_ATTRIBUTES &&
-                    (a & FILE_ATTRIBUTE_DIRECTORY)) {
-                    return OS_ISDIR;
-                }
+                return OS_ISDIR;
             }
         }
-        return win32_err_to_os(err);
+        rc = win_path_err_to_os(wpath, err);
+        free(wpath);
+        return rc;
     }
     free(wpath);
 
@@ -593,10 +758,8 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
     }
 
     p = (win_file*)out_file;
-    memset(p, 0, sizeof(*p));
-    p->base.methods = &win_io_methods;
     p->h = h;
-    p->lock_type = OS_LOCK_NONE;
+    p->writable = (flags & OS_OPEN_READWRITE) != 0;
 
     if (out_flags) {
         *out_flags = (flags & OS_OPEN_READWRITE) ? OS_OPEN_READWRITE : OS_OPEN_READONLY;
@@ -606,8 +769,209 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
     return OS_OK;
 }
 
+/* Resolves a wide path to an absolute, drive-qualified path. Returns an
+ * allocated string in *out_abs. */
+static int win_abs_path_w(const wchar_t* wpath, wchar_t** out_abs) {
+    DWORD need, copied;
+    DWORD saved_err;
+    wchar_t* abs;
+
+    *out_abs = NULL;
+
+    need = GetFullPathNameW(wpath, 0, NULL, NULL);
+    if (need == 0) {
+        saved_err = GetLastError();
+        return win32_err_to_os(saved_err);
+    }
+
+    abs = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
+    if (abs == NULL) return OS_NOMEM;
+
+    copied = GetFullPathNameW(wpath, need, abs, NULL);
+    if (copied == 0) {
+        saved_err = GetLastError();
+        free(abs);
+        return win32_err_to_os(saved_err);
+    }
+    if (copied >= need) {
+        free(abs);
+        return OS_INVAL;
+    }
+    *out_abs = abs;
+    return OS_OK;
+}
+
+/* Extracts the parent directory of an absolute wide path into an allocated
+ * string. Keeps the trailing separator for drive roots ("C:\"). */
+static int win_parent_dir_w(const wchar_t* wabs, wchar_t** out_parent) {
+    const wchar_t* p;
+    const wchar_t* last_sep = NULL;
+    size_t parent_len;
+    wchar_t* parent;
+
+    *out_parent = NULL;
+
+    for (p = wabs; *p != L'\0'; p++) {
+        if (*p == L'\\' || *p == L'/') last_sep = p;
+    }
+    if (last_sep == NULL) return OS_ERROR;
+
+    parent_len = (size_t)(last_sep - wabs);
+    /* "C:\file" must yield "C:\", not drive-relative "C:"; likewise preserve
+     * a leading root separator. */
+    if (parent_len == 0 || wabs[parent_len - 1] == L':') {
+        parent_len++;
+    }
+
+    parent = (wchar_t*)malloc((parent_len + 1) * sizeof(wchar_t));
+    if (parent == NULL) return OS_NOMEM;
+    memcpy(parent, wabs, parent_len * sizeof(wchar_t));
+    parent[parent_len] = L'\0';
+    *out_parent = parent;
+    return OS_OK;
+}
+
+/* Derives and canonicalizes the parent directory of wpath. Trailing
+ * separators are ignored; a root path has no parent -> OS_INVAL. The parent
+ * must exist and be a directory (OS_NOTFOUND/OS_NOTDIR otherwise). Symlinks
+ * and junctions in the parent are followed via GetFinalPathNameByHandleW. */
+static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
+    wchar_t* wabs = NULL;
+    wchar_t* wparent = NULL;
+    wchar_t* wcanon = NULL;
+    size_t len;
+    DWORD attrs, saved_err;
+    int rc;
+
+    *out_parent = NULL;
+    rc = win_abs_path_w(wpath, &wabs);
+    if (rc != OS_OK) return rc;
+
+    len = wcslen(wabs);
+    while (len > 1 && (wabs[len - 1] == L'\\' || wabs[len - 1] == L'/')) {
+        if (len == 3 && wabs[1] == L':') break;   /* Preserve "C:\". */
+        wabs[--len] = L'\0';
+    }
+    if ((len == 1 && (wabs[0] == L'\\' || wabs[0] == L'/')) ||
+        (len == 3 && wabs[1] == L':' &&
+         (wabs[2] == L'\\' || wabs[2] == L'/'))) {
+        free(wabs);
+        return OS_INVAL;   /* Root has no parent. */
+    }
+
+    rc = win_parent_dir_w(wabs, &wparent);
+    free(wabs);
+    if (rc != OS_OK) return rc;
+
+    rc = win_canonical_path_w(wparent, &wcanon);
+    free(wparent);
+    if (rc != OS_OK) return rc;
+
+    attrs = GetFileAttributesW(wcanon);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        saved_err = GetLastError();
+        rc = win_path_err_to_os(wcanon, saved_err);
+        free(wcanon);
+        return rc;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(wcanon);
+        return OS_NOTDIR;
+    }
+    *out_parent = wcanon;
+    return OS_OK;
+}
+
+/* Opens directory wdir with FILE_FLAG_BACKUP_SEMANTICS and flushes it.
+ * Reports open, non-directory, and flush failures rather than claiming
+ * durability. */
+static int win_sync_dir_wide(const wchar_t* wdir) {
+    HANDLE hdir;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD saved_err;
+
+    hdir = CreateFileW(wdir, GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (hdir == INVALID_HANDLE_VALUE) {
+        saved_err = GetLastError();
+        return win_path_err_to_os(wdir, saved_err);
+    }
+
+    if (!GetFileInformationByHandle(hdir, &info)) {
+        saved_err = GetLastError();
+        CloseHandle(hdir);
+        return win32_err_to_os(saved_err);
+    }
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(hdir);
+        return OS_NOTDIR;
+    }
+
+    if (!FlushFileBuffers(hdir)) {
+        saved_err = GetLastError();
+        CloseHandle(hdir);
+        return win32_err_to_os(saved_err);
+    }
+
+    CloseHandle(hdir);
+    return OS_OK;
+}
+
+/* Deletes a file, clearing FILE_ATTRIBUTE_READONLY and retrying if the first
+ * DeleteFileW is denied because of that attribute. Restores the attribute if
+ * the retry fails so a failed removal does not silently change metadata. */
+static BOOL win_delete_file_w(const wchar_t* wpath, DWORD* out_err) {
+    DWORD err;
+    if (DeleteFileW(wpath)) return TRUE;
+    err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED) {
+        DWORD attrs = GetFileAttributesW(wpath);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+            (attrs & FILE_ATTRIBUTE_READONLY)) {
+            if (SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY)) {
+                if (DeleteFileW(wpath)) return TRUE;
+                err = GetLastError();
+                (void)SetFileAttributesW(wpath, attrs);
+                *out_err = err;
+                return FALSE;
+            }
+        }
+    }
+    *out_err = err;
+    return FALSE;
+}
+
+/* Removes a directory, clearing FILE_ATTRIBUTE_READONLY and retrying if the
+ * first RemoveDirectoryW is denied because of that attribute. Restores the
+ * attribute if the retry fails. */
+static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
+    DWORD err;
+    if (RemoveDirectoryW(wpath)) return TRUE;
+    err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED) {
+        DWORD attrs = GetFileAttributesW(wpath);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+            (attrs & FILE_ATTRIBUTE_READONLY)) {
+            if (SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY)) {
+                if (RemoveDirectoryW(wpath)) return TRUE;
+                err = GetLastError();
+                (void)SetFileAttributesW(wpath, attrs);
+                *out_err = err;
+                return FALSE;
+            }
+        }
+    }
+    *out_err = err;
+    return FALSE;
+}
+
 /* Removes a file. If sync_dir=1, also flushes the parent directory to ensure
- * the removal is durable. */
+ * the removal is durable. Read-only files are removed by clearing the
+ * READONLY attribute (matching POSIX parent-permission semantics). */
 static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
     wchar_t* wpath = NULL;
     wchar_t* wparent = NULL;
@@ -615,50 +979,39 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
     int rc;
 
     (void)vfs;
-    if (path == NULL) return OS_ERROR;
+    if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
 
-    if (!DeleteFileW(wpath)) {
-        saved_err = GetLastError();
+    if (sync_dir) {
+        rc = win_resolve_parent_w(wpath, &wparent);
+        if (rc != OS_OK) {
+            free(wpath);
+            return rc;
+        }
+    }
+
+    if (!win_delete_file_w(wpath, &saved_err)) {
+        rc = win_path_err_to_os(wpath, saved_err);
+        if (saved_err == ERROR_ACCESS_DENIED) {
+            DWORD attrs = GetFileAttributesW(wpath);
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                rc = OS_ISDIR;
+            }
+        }
+        free(wparent);
         free(wpath);
-        return win32_err_to_os(saved_err);
+        return rc;
     }
 
     if (sync_dir) {
-        /* Extract parent directory path. */
-        wchar_t* last_sep = wcsrchr(wpath, L'\\');
-        if (last_sep == NULL) {
-            last_sep = wcsrchr(wpath, L'/');
-        }
-        if (last_sep != NULL) {
-            size_t parent_len = (size_t)(last_sep - wpath);
-            if (parent_len > 0) {
-                wparent = (wchar_t*)malloc((parent_len + 1) * sizeof(wchar_t));
-                if (wparent != NULL) {
-                    memcpy(wparent, wpath, parent_len * sizeof(wchar_t));
-                    wparent[parent_len] = L'\0';
-
-                    /* Open parent directory with FILE_FLAG_BACKUP_SEMANTICS
-                     * and flush it. */
-                    HANDLE hdir = CreateFileW(wparent, GENERIC_WRITE,
-                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                              NULL, OPEN_EXISTING,
-                                              FILE_FLAG_BACKUP_SEMANTICS, NULL);
-                    if (hdir != INVALID_HANDLE_VALUE) {
-                        if (!FlushFileBuffers(hdir)) {
-                            saved_err = GetLastError();
-                            CloseHandle(hdir);
-                            free(wparent);
-                            free(wpath);
-                            return win32_err_to_os(saved_err);
-                        }
-                        CloseHandle(hdir);
-                    }
-                    free(wparent);
-                }
-            }
+        rc = win_sync_dir_wide(wparent);
+        free(wparent);
+        if (rc != OS_OK) {
+            free(wpath);
+            return rc;
         }
     }
 
@@ -666,28 +1019,108 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
     return OS_OK;
 }
 
+/* Atomic rename (os.h flags). MoveFileExW with MOVEFILE_WRITE_THROUGH;
+ * MOVEFILE_REPLACE_EXISTING is added only for OS_RENAME_REPLACE, so no-replace
+ * collisions fail atomically with ERROR_ALREADY_EXISTS -> OS_EXISTS. Parent
+ * directories are resolved before the move and flushed after success when
+ * OS_RENAME_SYNC_DIR is set. */
+static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
+                          const char* new_path, int flags) {
+    wchar_t* wold = NULL;
+    wchar_t* wnew = NULL;
+    wchar_t* wold_dir = NULL;
+    wchar_t* wnew_dir = NULL;
+    DWORD move_flags = MOVEFILE_WRITE_THROUGH;
+    int rc;
+
+    (void)vfs;
+    if (old_path == NULL || new_path == NULL || old_path[0] == '\0' ||
+        new_path[0] == '\0') {
+        return OS_INVAL;
+    }
+    if (flags & ~(OS_RENAME_REPLACE | OS_RENAME_SYNC_DIR)) return OS_INVAL;
+
+    wold = utf8_to_wide(old_path, NULL);
+    if (wold == NULL) return win32_err_to_os(GetLastError());
+    wnew = utf8_to_wide(new_path, NULL);
+    if (wnew == NULL) {
+        rc = win32_err_to_os(GetLastError());
+        free(wold);
+        return rc;
+    }
+
+    if (flags & OS_RENAME_SYNC_DIR) {
+        rc = win_resolve_parent_w(wold, &wold_dir);
+        if (rc != OS_OK) {
+            free(wold);
+            free(wnew);
+            return rc;
+        }
+        rc = win_resolve_parent_w(wnew, &wnew_dir);
+        if (rc != OS_OK) {
+            free(wold_dir);
+            free(wold);
+            free(wnew);
+            return rc;
+        }
+    }
+
+    if (flags & OS_RENAME_REPLACE) move_flags |= MOVEFILE_REPLACE_EXISTING;
+    if (!MoveFileExW(wold, wnew, move_flags)) {
+        DWORD err = GetLastError();
+        if ((err == ERROR_PATH_NOT_FOUND || err == ERROR_DIRECTORY) &&
+            (win_path_hits_nondir(wold) || win_path_hits_nondir(wnew))) {
+            rc = OS_NOTDIR;
+        } else {
+            rc = win32_err_to_os(err);
+        }
+        free(wold_dir);
+        free(wnew_dir);
+        free(wold);
+        free(wnew);
+        return rc;
+    }
+
+    if (flags & OS_RENAME_SYNC_DIR) {
+        rc = win_sync_dir_wide(wold_dir);
+        if (rc == OS_OK && wcscmp(wold_dir, wnew_dir) != 0) {
+            rc = win_sync_dir_wide(wnew_dir);
+        }
+        free(wold_dir);
+        free(wnew_dir);
+        free(wold);
+        free(wnew);
+        return rc;
+    }
+
+    free(wold);
+    free(wnew);
+    return OS_OK;
+}
+
 /* OS_ACCESS_EXISTS -> *out_res 1 if the path exists. READ / READWRITE are
  * answered with a probe CreateFileW for the corresponding access rights
- * (attributes alone cannot reflect ACLs). For directories GENERIC_WRITE
- * cannot be granted on Windows, so READWRITE on a directory reports 0. */
+ * (attributes alone cannot reflect ACLs). FILE_FLAG_BACKUP_SEMANTICS lets the
+ * probe open directories too, so directory READWRITE reflects directory
+ * write access consistently with POSIX. */
 static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* out_res) {
     wchar_t* wpath;
     DWORD attrs;
     (void)vfs;
 
-    if (path == NULL || out_res == NULL) return OS_ERROR;
+    if (path == NULL || out_res == NULL) return OS_INVAL;
     switch (flags) {
         case OS_ACCESS_EXISTS:
         case OS_ACCESS_READ:
         case OS_ACCESS_READWRITE:
             break;
         default:
-            return OS_ERROR;
+            return OS_INVAL;
     }
 
     *out_res = 0;
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
 
     attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
@@ -731,142 +1164,222 @@ static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* o
     }
 }
 
+/* Queries path metadata through an open handle so symlinks are followed and
+ * the result matches file_info (and POSIX stat). */
 static int win_vfs_path_info(const os_vfs* vfs, const char* path, os_file_info* out_info) {
-    WIN32_FILE_ATTRIBUTE_DATA fad;
     wchar_t* wpath;
+    HANDLE h;
+    BY_HANDLE_FILE_INFORMATION bh;
+    int rc;
     (void)vfs;
-    if (path == NULL || out_info == NULL) return OS_ERROR;
+    if (path == NULL || out_info == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
-    if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
+
+    h = CreateFileW(wpath, 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
+        rc = win_path_err_to_os(wpath, err);
         free(wpath);
-        return win32_err_to_os(err);
+        return rc;
     }
     free(wpath);
-    win_attrs_to_file_info(&fad, out_info);
+
+    if (!GetFileInformationByHandle(h, &bh)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return win32_err_to_os(err);
+    }
+    CloseHandle(h);
+    win_bh_to_file_info(&bh, out_info);
     return OS_OK;
 }
 
+/* Creates a single directory; existing paths and missing parents map through
+ * win32_err_to_os (typically OS_EXISTS / OS_NOTFOUND). */
 static int win_vfs_mkdir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
+    int rc;
     (void)vfs;
-    if (path == NULL) return OS_ERROR;
+    if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
     if (!CreateDirectoryW(wpath, NULL)) {
         DWORD err = GetLastError();
+        rc = win_path_err_to_os(wpath, err);
         free(wpath);
-        return win32_err_to_os(err);
+        return rc;
     }
     free(wpath);
     return OS_OK;
 }
 
+/* Removes an empty directory. Non-empty or missing paths return mapped OS_*;
+ * read-only directories have FILE_ATTRIBUTE_READONLY cleared and retried
+ * (matching POSIX parent-permission semantics). */
 static int win_vfs_rmdir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
+    DWORD saved_err;
+    int rc;
     (void)vfs;
-    if (path == NULL) return OS_ERROR;
+    if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
-    if (!RemoveDirectoryW(wpath)) {
-        DWORD err = GetLastError();
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    if (!win_remove_dir_w(wpath, &saved_err)) {
+        rc = win_path_err_to_os(wpath, saved_err);
         free(wpath);
-        return win32_err_to_os(err);
+        return rc;
     }
     free(wpath);
     return OS_OK;
 }
 
-/* Windows has no directory-fsync primitive accessible without opening the
- * directory. Opening a directory requires FILE_FLAG_BACKUP_SEMANTICS, which
- * may not be available in all security contexts. We attempt it; if it fails,
- * we report success (best-effort). */
+/* Flushes a directory after resolving path to an absolute canonical directory
+ * path. Reports failure instead of claiming durability on a best-effort basis. */
 static int win_vfs_sync_dir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
-    HANDLE hdir;
+    wchar_t* wcanon = NULL;
+    int rc;
     (void)vfs;
 
-    if (path == NULL) return OS_ERROR;
+    if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
 
-    hdir = CreateFileW(wpath, GENERIC_WRITE,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       NULL, OPEN_EXISTING,
-                       FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    rc = win_canonical_path_w(wpath, &wcanon);
     free(wpath);
+    if (rc != OS_OK) return rc;
 
-    if (hdir == INVALID_HANDLE_VALUE) {
-        /* Best-effort: if we can't open the directory, report success. */
-        return OS_OK;
+    rc = win_sync_dir_wide(wcanon);
+    free(wcanon);
+    return rc;
+}
+
+/* Flushes the canonicalized parent directory of path (after create/mkdir/
+ * remove/rename). Missing or non-directory parent -> OS_NOTFOUND/OS_NOTDIR. */
+static int win_vfs_sync_parent_dir(const os_vfs* vfs, const char* path) {
+    wchar_t* wpath;
+    wchar_t* wparent = NULL;
+    int rc;
+    (void)vfs;
+
+    if (path == NULL || path[0] == '\0') return OS_INVAL;
+
+    wpath = utf8_to_wide(path, NULL);
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    rc = win_resolve_parent_w(wpath, &wparent);
+    free(wpath);
+    if (rc != OS_OK) return rc;
+    rc = win_sync_dir_wide(wparent);
+    free(wparent);
+    return rc;
+}
+
+/* Resolves wpath to a canonical absolute path, following symlinks for
+ * existing paths via GetFinalPathNameByHandleW. Missing paths fall back to
+ * lexical GetFullPathNameW normalization (matching POSIX realpath fallback). */
+static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
+    HANDLE h;
+    DWORD err, cap, len;
+    wchar_t* buf;
+
+    *out_path = NULL;
+
+    h = CreateFileW(wpath, 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+            err == ERROR_DIRECTORY) {
+            return win_abs_path_w(wpath, out_path);
+        }
+        return win_path_err_to_os(wpath, err);
     }
 
-    if (!FlushFileBuffers(hdir)) {
-        DWORD err = GetLastError();
-        CloseHandle(hdir);
-        return win32_err_to_os(err);
+    cap = 512;
+    buf = NULL;
+    for (;;) {
+        buf = (wchar_t*)malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            CloseHandle(h);
+            return OS_NOMEM;
+        }
+        len = GetFinalPathNameByHandleW(h, buf, cap,
+                                        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (len == 0) {
+            err = GetLastError();
+            free(buf);
+            CloseHandle(h);
+            return win32_err_to_os(err);
+        }
+        if (len < cap) break;
+        free(buf);
+        buf = NULL;
+        cap = len + 1;
     }
+    CloseHandle(h);
 
-    CloseHandle(hdir);
+    /* Strip the Win32 extended prefix so callers see a normal drive-qualified
+     * or UNC path. */
+    if (len >= 8 && wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) {
+        memmove(buf + 2, buf + 8, (len - 8 + 1) * sizeof(wchar_t));
+        len -= 6;
+    } else if (len >= 7 && wcsncmp(buf, L"\\\\?\\", 4) == 0 &&
+               buf[5] == L':' && buf[6] == L'\\') {
+        memmove(buf, buf + 4, (len - 4 + 1) * sizeof(wchar_t));
+        len -= 4;
+    }
+    assert(buf[len] == L'\0');
+    *out_path = buf;
     return OS_OK;
 }
 
-/* Resolves path to an absolute, drive-qualified UTF-8 path. Truncates to
- * n_out bytes (always NUL-terminated) and reports OS_ERROR if too small. */
+/* Resolves path to an absolute, drive-qualified UTF-8 path. Requires the
+ * full result plus NUL to fit in n_out bytes; otherwise returns OS_INVAL
+ * without truncating. */
 static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out, char* z_out) {
     wchar_t* wpath;
-    DWORD need, copied;
     wchar_t* wfull;
     char* utf8;
-    int len;
+    int len, rc;
     (void)vfs;
-    if (path == NULL || z_out == NULL || n_out <= 0) return OS_ERROR;
+    if (path == NULL || z_out == NULL || n_out <= 0) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return OS_NOMEM;
+    if (wpath == NULL) return win32_err_to_os(GetLastError());
 
-    need = GetFullPathNameW(wpath, 0, NULL, NULL);   /* Required size incl. NUL. */
-    if (need == 0) {
-        DWORD err = GetLastError();
-        free(wpath);
-        return win32_err_to_os(err);
-    }
-
-    wfull = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
-    if (wfull == NULL) {
-        free(wpath);
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return OS_NOMEM;
-    }
-    copied = GetFullPathNameW(wpath, need, wfull, NULL);
+    rc = win_canonical_path_w(wpath, &wfull);
     free(wpath);
-    if (copied == 0 || copied >= need) {
-        free(wfull);
-        return OS_ERROR;
-    }
+    if (rc != OS_OK) return rc;
 
     utf8 = wide_to_utf8(wfull, &len);
     free(wfull);
-    if (utf8 == NULL) return OS_NOMEM;
+    if (utf8 == NULL) return win32_err_to_os(GetLastError());
 
     if (len + 1 > n_out) {
         free(utf8);
-        return OS_ERROR;
+        return OS_INVAL;
     }
     memcpy(z_out, utf8, (size_t)len + 1);
     free(utf8);
     return OS_OK;
 }
 
+/* Fills z_out with n_byte bytes from the system-preferred CSPRNG.
+ * n_byte == 0 is a no-op; BCrypt NTSTATUS values are mapped to OS_*. */
 static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     NTSTATUS status;
     (void)vfs;
-    if (n_byte < 0 || (n_byte > 0 && z_out == NULL)) return OS_ERROR;
+    if (n_byte < 0 || (n_byte > 0 && z_out == NULL)) return OS_INVAL;
     if (n_byte == 0) return OS_OK;
 
     status = BCryptGenRandom(NULL, (PUCHAR)z_out, (ULONG)n_byte,
@@ -886,26 +1399,44 @@ static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     return OS_OK;
 }
 
+/* Sleeps for at least microseconds, rounded up to Win32's millisecond
+ * granularity. Negative durations are rejected. */
 static int win_vfs_sleep(const os_vfs* vfs, int microseconds) {
     (void)vfs;
-    if (microseconds < 0) return OS_ERROR;
-    Sleep((DWORD)(microseconds / 1000));
+    if (microseconds < 0) return OS_INVAL;
+    if (microseconds > 0) {
+        Sleep((DWORD)(((int64_t)microseconds + 999) / 1000));
+    }
     return OS_OK;
 }
 
+/* Returns the current UTC time as Unix epoch milliseconds. 
+*  out_ms : receives the time if successful
+*/
 static int win_vfs_current_time_ms(const os_vfs* vfs, int64_t* out_ms) {
     FILETIME ft;
     (void)vfs;
-    if (out_ms == NULL) return OS_ERROR;
+
+    assert(out_ms != NULL);
+    if (out_ms == NULL) {
+        LOG("out_ms variable can't be NULL.\n");
+        return OS_INVAL;
+    }
 
     /* High-resolution variant of GetSystemTimeAsFileTime (Win8+). */
     GetSystemTimePreciseAsFileTime(&ft);
+    assert(ft.dwLowDateTime != 0 || ft.dwHighDateTime != 0); /* check if clock produced a value */
+
     *out_ms = win_filetime_to_unix_ms(&ft);
+    assert(*out_ms > 0);
+
     return OS_OK;
 }
 
 /* ---------------------------------------------------------------- vfs export */
 
+/* Exported VFS descriptor; member order matches the os_vfs function-pointer
+ * layout in os.h. */
 static const os_vfs rgdb_os_win_vfs = {
     "win32",
     sizeof(win_file),
@@ -913,12 +1444,14 @@ static const os_vfs rgdb_os_win_vfs = {
     NULL,                    /* app_data */
     win_vfs_open,
     win_vfs_remove,
+    win_vfs_rename,
     win_vfs_access,
     win_vfs_full_pathname,
     win_vfs_path_info,
     win_vfs_mkdir,
     win_vfs_rmdir,
     win_vfs_sync_dir,
+    win_vfs_sync_parent_dir,
     win_vfs_randomness,
     win_vfs_sleep,
     win_vfs_current_time_ms

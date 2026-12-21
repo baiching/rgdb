@@ -5,9 +5,7 @@
  * Changes from the C++ original, beyond the mechanical translation:
  *
  *   1. `int d = (int)malloc(10);` was a leaked allocation whose pointer was
- *      truncated to int. It served no purpose, so it is gone. The allocator
- *      path is exercised properly below through the page allocator, which is
- *      the component that actually needs to be smoke-tested.
+ *      truncated to int. It served no purpose, so it is gone.
  *
  *   2. std::cerr / std::cout became fprintf / fputs on stderr / stdout.
  *
@@ -16,8 +14,6 @@
  */
 
 #include "rgdb.h"
-
-#include "storage/page_allocator.h"
 
 #include <pg_query.h>
 
@@ -70,7 +66,6 @@ int main(void)
 	printf("rgdb %s (C11)\n", RGDB_VERSION_STRING);
 
 	failures = run_parser_tests();
-	//failures += run_page_allocator_smoke_test();
 
 	/* Optional: ensures all memory is freed upon program exit (Valgrind). */
 	pg_query_exit();
