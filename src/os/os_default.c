@@ -25,8 +25,18 @@ const os_vfs* os_default_vfs(void) {
 }
 
 os_file* os_alloc_file(const os_vfs* vfs) {
+    os_file* file;
     if (vfs == NULL || vfs->os_file_size == 0) return NULL;
-    return (os_file*)calloc(1, (size_t)vfs->os_file_size);
+    file = (os_file*)calloc(1, (size_t)vfs->os_file_size);
+    if (file == NULL) return NULL;
+#if defined(_WIN32)
+    os_win_init_file(file);
+#elif defined(__APPLE__)
+    os_posix_init_file(file);
+#else
+    os_posix_init_file(file);
+#endif
+    return file;
 }
 
 void os_free_file(os_file* file) {
