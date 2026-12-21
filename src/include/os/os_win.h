@@ -1,6 +1,6 @@
 /* To work with windows machine */
-#ifndef OS_WIN_H
-#define OS_WIN_H
+#ifndef RGDB_OS_WIN_H
+#define RGDB_OS_WIN_H
 
 #if !defined(_WIN32)
 #error "os_win.h is for windows builds only"
@@ -13,6 +13,9 @@
  * at least vfs->os_file_size bytes and pass it as out_file to vfs->open.
  * close() releases OS resources but never frees that buffer. */
 const os_vfs* os_win_vfs(void);
+
+/* Internal: initialise a freshly allocated file buffer (used by os_alloc_file). */
+void os_win_init_file(os_file* file);
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
