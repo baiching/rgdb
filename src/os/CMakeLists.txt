@@ -17,6 +17,8 @@ else()
   target_sources(os PRIVATE "os_linux.c")
 endif()
 
-# Sources include the headers qualified by module folder ("os/..."), so
-# the include root is src/include, not this directory.
+# Sources include the headers qualified by module folder ("os/..."), so the
+# include root is src/include, not this directory.
 target_include_directories(os PUBLIC "${CMAKE_SOURCE_DIR}/src/include")
+
+rgdb_apply_c11_warnings(os)
