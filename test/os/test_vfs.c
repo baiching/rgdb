@@ -12,7 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -72,8 +76,13 @@ static void test_basic_io(const os_vfs* vfs, const char* path) {
     CHECK(info.is_dir == 0);
     CHECK(info.is_readonly == 0);
 
-    /* Sync. */
+    /* Sync: 0 means FULL, FULL dominates DATAONLY, unknown bits are OS_INVAL. */
     CHECK_ERR(file->methods->sync(file, OS_SYNC_FULL), OS_OK);
+    CHECK_ERR(file->methods->sync(file, 0), OS_OK);
+    CHECK_ERR(file->methods->sync(file, OS_SYNC_DATAONLY), OS_OK);
+    CHECK_ERR(file->methods->sync(file, OS_SYNC_DATAONLY | OS_SYNC_FULL), OS_OK);
+    CHECK_ERR(file->methods->sync(file, 0x04), OS_INVAL);
+    CHECK_ERR(file->methods->sync(file, OS_SYNC_FULL | 0x40), OS_INVAL);
 
     /* Reopen read-only and check the error surface. */
     CHECK_ERR(file->methods->close(file), OS_OK);
@@ -81,9 +90,14 @@ static void test_basic_io(const os_vfs* vfs, const char* path) {
     CHECK_ERR(vfs->open(vfs, path, file, OS_OPEN_READONLY, &flags), OS_OK);
     CHECK(flags == OS_OPEN_READONLY);
     CHECK_ERR(file->methods->read(file, buf, 5, 0), 5);
-    /* Writing / truncating through a read-only handle is OS_READONLY. */
+    /* Writing / truncating / syncing through a read-only handle is OS_READONLY. */
     CHECK_ERR(file->methods->write(file, "x", 1, 0), OS_READONLY);
     CHECK_ERR(file->methods->truncate(file, 1), OS_READONLY);
+    CHECK_ERR(file->methods->sync(file, OS_SYNC_FULL), OS_READONLY);
+    CHECK_ERR(file->methods->sync(file, OS_SYNC_DATAONLY), OS_READONLY);
+    CHECK_ERR(file->methods->sync(file, 0), OS_READONLY);
+    /* Invalid flag bits are OS_INVAL even on a read-only handle. */
+    CHECK_ERR(file->methods->sync(file, 0x04), OS_INVAL);
     CHECK_ERR(file->methods->close(file), OS_OK);
     CHECK_ERR(file->methods->close(file), OS_OK);   /* Idempotent. */
     CHECK_ERR(file->methods->read(file, buf, 1, 0), OS_ERROR);
@@ -96,6 +110,40 @@ static void test_basic_io(const os_vfs* vfs, const char* path) {
     /* Open of a missing file must fail. */
     CHECK_ERR(vfs->open(vfs, "definitely_missing_file_xyz", file, OS_OPEN_READONLY, &flags),
               OS_NOTFOUND);
+
+    /* A regular file in a path component is OS_NOTDIR on every backend. */
+    {
+        char child[256];
+        snprintf(child, sizeof(child), "%s/child", path);
+        CHECK_ERR(vfs->open(vfs, child, file, OS_OPEN_READONLY, &flags), OS_NOTDIR);
+        CHECK_ERR(vfs->mkdir(vfs, child), OS_NOTDIR);
+        CHECK_ERR(vfs->path_info(vfs, child, &info), OS_NOTDIR);
+    }
+
+#ifdef _WIN32
+    /* Windows converts UTF-8 paths; malformed input must be OS_INVAL, not NOMEM. */
+    {
+        const char bad_path[] = { (char)-1, '\0' };   /* Raw byte 0xFF. */
+        CHECK_ERR(vfs->open(vfs, bad_path, file, OS_OPEN_READONLY, &flags), OS_INVAL);
+        CHECK_ERR(vfs->path_info(vfs, bad_path, &info), OS_INVAL);
+        CHECK_ERR(vfs->mkdir(vfs, bad_path), OS_INVAL);
+        CHECK_ERR(vfs->sync_dir(vfs, bad_path), OS_INVAL);
+    }
+#endif
+
+    /* A fresh handle is a safe closed handle, even after a failed open. */
+    {
+        os_file* fresh = os_alloc_file(vfs);
+        CHECK(fresh != NULL);
+        CHECK(fresh->methods != NULL);
+        CHECK_ERR(fresh->methods->read(fresh, buf, 1, 0), OS_ERROR);
+        CHECK_ERR(fresh->methods->lock(fresh, OS_LOCK_SHARED), OS_ERROR);
+        CHECK_ERR(fresh->methods->close(fresh), OS_OK);
+        CHECK_ERR(vfs->open(vfs, "definitely_missing_file_xyz", fresh,
+                            OS_OPEN_READONLY, &flags), OS_NOTFOUND);
+        CHECK_ERR(fresh->methods->close(fresh), OS_OK);
+        os_free_file(fresh);
+    }
 
     os_free_file(file);
 }
@@ -117,16 +165,36 @@ static void test_two_handles(const os_vfs* vfs, const char* path) {
     CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
     CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_BUSY);
 
-    /* Pending, then exclusive must wait for b's shared lock. */
+    /* Pending, then exclusive must wait for b's shared lock. The failed
+     * upgrade leaves a at PENDING; b can release and a retries cleanly. */
     CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_BUSY);
     CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
 
-    /* Downgrade to SHARED, then release everything. */
-    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);
-    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    /* While a is exclusive, b cannot acquire SHARED. */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+
+    /* Downgrade to PENDING: PENDING byte blocks new SHARED readers. */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+
+    /* unlock(NONE) releases PENDING/RESERVED/shared and is idempotent. */
     CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Cleanup recovered the handle: full ladder works after failed paths. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
     CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
 
     CHECK_ERR(a->methods->close(a), OS_OK);
@@ -142,15 +210,17 @@ static void test_two_handles(const os_vfs* vfs, const char* path) {
 static void test_posix_cross_process(const os_vfs* vfs, const char* path) {
     os_file* a = os_alloc_file(vfs);
     int flags;
+    pid_t pid;
+    int status = 0;
 
     CHECK_ERR(vfs->open(vfs, path, a, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
 
-    fflush(stdout);   /* So the forked child does not replay buffered output. */
-    pid_t pid = fork();
+    fflush(stdout);   /* So forked children do not replay buffered output. */
+    pid = fork();
     if (pid == 0) {
-        /* Child: fresh handle, its own lock state. */
+        /* Child 1: fresh handle, its own lock state. */
         int child_failures = 0;
         os_file* b = os_alloc_file(vfs);
         if (b == NULL) _exit(1);
@@ -164,30 +234,64 @@ static void test_posix_cross_process(const os_vfs* vfs, const char* path) {
         if (b->methods->lock(b, OS_LOCK_PENDING) != OS_ERROR) child_failures++;
 
         if (b->methods->unlock(b, OS_LOCK_NONE) != OS_OK) child_failures++;
+        if (b->methods->unlock(b, OS_LOCK_NONE) != OS_OK) child_failures++;
+        if (b->methods->close(b) != OS_OK) child_failures++;
         _exit(child_failures == 0 ? 0 : 1);
     }
 
-    /* Parent: wait for the child, then continue the ladder. */
-    {
-        int status = 0;
-        CHECK(waitpid(pid, &status, 0) == pid);
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    /* Parent: wait for the child. */
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Parent holds only SHARED now after dropping everything (and repeated
+     * unlock(NONE) is idempotent). */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        /* Child 2: failed EXCLUSIVE upgrade must leave PENDING state intact,
+         * and unlock(NONE) must release PENDING/RESERVED/shared locks. */
+        int child_failures = 0;
+        os_file* b = os_alloc_file(vfs);
+        if (b == NULL) _exit(1);
+        if (vfs->open(vfs, path, b, OS_OPEN_READWRITE, &flags) != OS_OK) _exit(1);
+
+        if (b->methods->lock(b, OS_LOCK_SHARED) != OS_OK) child_failures++;
+        if (b->methods->lock(b, OS_LOCK_RESERVED) != OS_OK) child_failures++;
+        if (b->methods->lock(b, OS_LOCK_PENDING) != OS_OK) child_failures++;
+        if (b->methods->lock(b, OS_LOCK_EXCLUSIVE) != OS_BUSY) child_failures++;
+        if (b->methods->unlock(b, OS_LOCK_NONE) != OS_OK) child_failures++;
+        if (b->methods->unlock(b, OS_LOCK_NONE) != OS_OK) child_failures++;
+        /* State recovered: SHARED can be reacquired after cleanup. */
+        if (b->methods->lock(b, OS_LOCK_SHARED) != OS_OK) child_failures++;
+        if (b->methods->unlock(b, OS_LOCK_NONE) != OS_OK) child_failures++;
+        if (b->methods->close(b) != OS_OK) child_failures++;
+        _exit(child_failures == 0 ? 0 : 1);
     }
 
-    /* Drop everything, then walk the full ladder to EXCLUSIVE. The child is
-     * gone so nothing contests it now. */
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Parent walks the full ladder to EXCLUSIVE. The children are gone so
+     * nothing contests it now; the last child proved PENDING/RESERVED were
+     * not leaked. */
     CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
     CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
     CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
     CHECK_ERR(a->methods->close(a), OS_OK);
     os_free_file(a);
 }
 #endif
 
-static void test_paths_and_dirs(const os_vfs* vfs, const char* tmp_dir) {
+static void test_paths_and_dirs(const os_vfs* vfs, const char* tmp_dir,
+                                const char* test_dir) {
     char full[512];
     os_file_info info;
     int res;
@@ -210,30 +314,40 @@ static void test_paths_and_dirs(const os_vfs* vfs, const char* tmp_dir) {
         CHECK(full[0] != '\0');
     }
 
-    /* Opening a directory as a file must fail. */
+    /* Opening a directory as a file must fail with OS_ISDIR. */
     {
         os_file* f = os_alloc_file(vfs);
         CHECK(f != NULL);
-        CHECK(vfs->open(vfs, tmp_dir, f, OS_OPEN_READONLY, &res_flags_dummy) < 0);
+        CHECK_ERR(vfs->open(vfs, tmp_dir, f, OS_OPEN_READONLY, &res_flags_dummy), OS_ISDIR);
         os_free_file(f);
     }
 
-    /* path_info on the temp dir. */
+    /* path_info on the temp dir: directories report size == 0. */
     CHECK_ERR(vfs->path_info(vfs, tmp_dir, &info), OS_OK);
     CHECK(info.is_dir == 1);
+    CHECK(info.size == 0);
 
     /* mkdir / rmdir round-trip. */
-    CHECK_ERR(vfs->mkdir(vfs, "test_vfs_dir_tmp"), OS_OK);
-    CHECK_ERR(vfs->mkdir(vfs, "test_vfs_dir_tmp"), OS_EXISTS);
-    CHECK_ERR(vfs->path_info(vfs, "test_vfs_dir_tmp", &info), OS_OK);
+    CHECK_ERR(vfs->mkdir(vfs, test_dir), OS_OK);
+    CHECK_ERR(vfs->mkdir(vfs, test_dir), OS_EXISTS);
+    CHECK_ERR(vfs->path_info(vfs, test_dir, &info), OS_OK);
     CHECK(info.is_dir == 1);
-    CHECK_ERR(vfs->rmdir(vfs, "test_vfs_dir_tmp"), OS_OK);
-    CHECK_ERR(vfs->access(vfs, "test_vfs_dir_tmp", OS_ACCESS_EXISTS, &res), OS_OK);
+    CHECK(info.size == 0);
+    /* Writable directory access checks agree across POSIX and Windows. */
+    CHECK_ERR(vfs->access(vfs, test_dir, OS_ACCESS_READ, &res), OS_OK);
+    CHECK(res == 1);
+    CHECK_ERR(vfs->access(vfs, test_dir, OS_ACCESS_READWRITE, &res), OS_OK);
+    CHECK(res == 1);
+    CHECK_ERR(vfs->rmdir(vfs, test_dir), OS_OK);
+    CHECK_ERR(vfs->access(vfs, test_dir, OS_ACCESS_EXISTS, &res), OS_OK);
     CHECK(res == 0);
 
     /* access on a missing file. */
     CHECK_ERR(vfs->access(vfs, "definitely_missing_file_xyz", OS_ACCESS_EXISTS, &res), OS_OK);
     CHECK(res == 0);
+
+    /* sync_dir reports failures instead of claiming durability. */
+    CHECK_ERR(vfs->sync_dir(vfs, "definitely_missing_file_xyz"), OS_NOTFOUND);
 }
 
 static void test_remove(const os_vfs* vfs, const char* path) {
@@ -245,17 +359,464 @@ static void test_remove(const os_vfs* vfs, const char* path) {
     CHECK_ERR(file->methods->close(file), OS_OK);
     CHECK_ERR(vfs->access(vfs, path, OS_ACCESS_EXISTS, &res), OS_OK);
     CHECK(res == 1);
+    /* sync_dir on a regular file is OS_NOTDIR on every backend. */
+    CHECK_ERR(vfs->sync_dir(vfs, path), OS_NOTDIR);
+    /* Bare relative path with sync_dir=1 exercises parent-directory syncing. */
     CHECK_ERR(vfs->remove(vfs, path, 1), OS_OK);
     CHECK_ERR(vfs->access(vfs, path, OS_ACCESS_EXISTS, &res), OS_OK);
     CHECK(res == 0);
+    CHECK_ERR(vfs->remove(vfs, "definitely_missing_file_xyz", 1), OS_NOTFOUND);
     os_free_file(file);
+}
+
+/* Portable helpers for the read-only conformance tests. Paths used here are
+ * ASCII temp names generated by the test itself. */
+static int test_make_file_readonly(const char* path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    return SetFileAttributesA(path, attrs | FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+#else
+    return chmod(path, 0444) == 0 ? 1 : 0;
+#endif
+}
+
+static int test_make_dir_readonly(const char* path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+    return SetFileAttributesA(path, attrs | FILE_ATTRIBUTE_READONLY) ? 1 : 0;
+#else
+    return chmod(path, 0555) == 0 ? 1 : 0;
+#endif
+}
+
+static void test_restore_dir_writable(const char* path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        (void)SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+#else
+    (void)chmod(path, 0755);
+#endif
+}
+
+static void check_file_content(const os_vfs* vfs, const char* path,
+                               const char* expected, int len) {
+    os_file* f = os_alloc_file(vfs);
+    int flags;
+    char buf[32];
+    CHECK(f != NULL);
+    CHECK(len <= (int)sizeof(buf));
+    CHECK_ERR(vfs->open(vfs, path, f, OS_OPEN_READONLY, &flags), OS_OK);
+    memset(buf, 0, sizeof(buf));
+    CHECK_ERR(f->methods->read(f, buf, len, 0), len);
+    CHECK(memcmp(buf, expected, (size_t)len) == 0);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    os_free_file(f);
+}
+
+static void test_invalid_args(const os_vfs* vfs, const char* path) {
+    os_file* f = os_alloc_file(vfs);
+    int flags;
+    int res;
+    char out[16];
+
+    CHECK(f != NULL);
+    CHECK_ERR(vfs->open(vfs, NULL, f, OS_OPEN_READONLY, &flags), OS_INVAL);
+    CHECK_ERR(vfs->open(vfs, path, NULL, OS_OPEN_READONLY, &flags), OS_INVAL);
+    CHECK_ERR(vfs->open(vfs, NULL, NULL, OS_OPEN_READONLY, &flags), OS_INVAL);
+    CHECK_ERR(vfs->remove(vfs, NULL, 0), OS_INVAL);
+    CHECK_ERR(vfs->access(vfs, NULL, OS_ACCESS_EXISTS, &res), OS_INVAL);
+    CHECK_ERR(vfs->access(vfs, path, OS_ACCESS_EXISTS, NULL), OS_INVAL);
+    CHECK_ERR(vfs->access(vfs, path, 999, &res), OS_INVAL);
+    CHECK_ERR(vfs->full_pathname(vfs, NULL, (int)sizeof(out), out), OS_INVAL);
+    CHECK_ERR(vfs->full_pathname(vfs, path, 16, NULL), OS_INVAL);
+    CHECK_ERR(vfs->full_pathname(vfs, path, 0, NULL), OS_INVAL);
+    CHECK_ERR(vfs->full_pathname(vfs, path, -1, NULL), OS_INVAL);
+    CHECK_ERR(vfs->path_info(vfs, NULL, NULL), OS_INVAL);
+    CHECK_ERR(vfs->path_info(vfs, path, NULL), OS_INVAL);
+    CHECK_ERR(vfs->mkdir(vfs, NULL), OS_INVAL);
+    CHECK_ERR(vfs->rmdir(vfs, NULL), OS_INVAL);
+    CHECK_ERR(vfs->sync_dir(vfs, NULL), OS_INVAL);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, NULL), OS_INVAL);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, ""), OS_INVAL);
+    CHECK_ERR(vfs->rename(vfs, NULL, path, 0), OS_INVAL);
+    CHECK_ERR(vfs->rename(vfs, path, NULL, 0), OS_INVAL);
+    CHECK_ERR(vfs->rename(vfs, "", path, 0), OS_INVAL);
+    CHECK_ERR(vfs->rename(vfs, path, "", 0), OS_INVAL);
+    CHECK_ERR(vfs->rename(vfs, path, path, 0x04), OS_INVAL);
+    {
+        char rnd[4];
+        CHECK_ERR(vfs->randomness(vfs, -1, rnd), OS_INVAL);
+        CHECK_ERR(vfs->randomness(vfs, 1, NULL), OS_INVAL);
+        CHECK_ERR(vfs->randomness(vfs, 0, NULL), OS_OK);
+    }
+    CHECK_ERR(vfs->sleep(vfs, -1), OS_INVAL);
+    CHECK_ERR(vfs->current_time_ms(vfs, NULL), OS_INVAL);
+
+    /* Selector methods validate file arguments after open. */
+    CHECK_ERR(vfs->open(vfs, path, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    {
+        char buf[4] = { 0, 0, 0, 0 };
+
+        CHECK_ERR(f->methods->read(f, NULL, 1, 0), OS_INVAL);
+        CHECK_ERR(f->methods->read(f, buf, -1, 0), OS_INVAL);
+        CHECK_ERR(f->methods->read(f, buf, 1, -1), OS_INVAL);
+        CHECK_ERR(f->methods->read(f, buf, 1, INT64_MAX), OS_INVAL);
+        CHECK_ERR(f->methods->write(f, NULL, 1, 0), OS_INVAL);
+        CHECK_ERR(f->methods->write(f, buf, -1, 0), OS_INVAL);
+        CHECK_ERR(f->methods->write(f, buf, 1, -1), OS_INVAL);
+        CHECK_ERR(f->methods->write(f, buf, 1, INT64_MAX), OS_INVAL);
+        CHECK_ERR(f->methods->truncate(f, -1), OS_INVAL);
+        CHECK_ERR(f->methods->file_size(f, NULL), OS_INVAL);
+        CHECK_ERR(f->methods->file_info(f, NULL), OS_INVAL);
+        CHECK_ERR(f->methods->lock(f, OS_LOCK_NONE), OS_INVAL);
+        CHECK_ERR(f->methods->lock(f, OS_LOCK_EXCLUSIVE + 1), OS_INVAL);
+        CHECK_ERR(f->methods->unlock(f, OS_LOCK_NONE - 1), OS_INVAL);
+        CHECK_ERR(f->methods->unlock(f, OS_LOCK_EXCLUSIVE + 1), OS_INVAL);
+        /* Ladder misuse is OS_ERROR, not an invalid-argument code. */
+        CHECK_ERR(f->methods->lock(f, OS_LOCK_RESERVED), OS_ERROR);
+        CHECK_ERR(f->methods->preallocate(f, -1), OS_INVAL);
+        CHECK_ERR(f->methods->preallocate(NULL, 1), OS_INVAL);
+    }
+    CHECK_ERR(f->methods->close(NULL), OS_INVAL);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(f->methods->preallocate(f, 4096), OS_ERROR);
+    CHECK_ERR(vfs->remove(vfs, path, 0), OS_OK);
+    os_free_file(f);
+}
+
+static void test_lock_state_single(const os_vfs* vfs, const char* path) {
+    os_file* a = os_alloc_file(vfs);
+    int flags;
+
+    CHECK(a != NULL);
+    CHECK_ERR(vfs->open(vfs, path, a, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+
+    /* Ladder misuse does not disturb state. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_ERROR);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_ERROR);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_ERROR);
+
+    /* Full ladder, one-level-at-a-time downgrades, repeated unlock idempotence. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+
+    /* Closed handle is a state error (OS_ERROR), not OS_BUSY. */
+    CHECK_ERR(a->methods->close(a), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_ERROR);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_ERROR);
+    CHECK_ERR(a->methods->close(a), OS_OK);
+    os_free_file(a);
+}
+
+static void test_rename(const os_vfs* vfs, const char* suffix) {
+    char a[256], b[256], c[256], dir1[256], dir2[256];
+    char missing[256], no_parent[384];
+    os_file* f = os_alloc_file(vfs);
+    int flags, res;
+    os_file_info info;
+
+    snprintf(a, sizeof(a), "test_vfs_%s_ra.dat", suffix);
+    snprintf(b, sizeof(b), "test_vfs_%s_rb.dat", suffix);
+    snprintf(c, sizeof(c), "test_vfs_%s_rc.dat", suffix);
+    snprintf(dir1, sizeof(dir1), "test_vfs_%s_rd1", suffix);
+    snprintf(dir2, sizeof(dir2), "test_vfs_%s_rd2", suffix);
+    snprintf(missing, sizeof(missing), "test_vfs_%s_missing.dat", suffix);
+    snprintf(no_parent, sizeof(no_parent), "test_vfs_%s_no_parent/dest.dat", suffix);
+    CHECK(f != NULL);
+
+    /* Prepare a="AAAA", b="BBBB". */
+    CHECK_ERR(vfs->open(vfs, a, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->write(f, "AAAA", 4, 0), 4);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(vfs->open(vfs, b, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->write(f, "BBBB", 4, 0), 4);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+
+    /* No-replace collision: OS_EXISTS and neither file is changed. */
+    CHECK_ERR(vfs->rename(vfs, a, b, 0), OS_EXISTS);
+    check_file_content(vfs, a, "AAAA", 4);
+    check_file_content(vfs, b, "BBBB", 4);
+
+    /* Replace is atomic: source disappears, destination gets source bytes. */
+    CHECK_ERR(vfs->rename(vfs, a, b, OS_RENAME_REPLACE), OS_OK);
+    CHECK_ERR(vfs->access(vfs, a, OS_ACCESS_EXISTS, &res), OS_OK);
+    CHECK(res == 0);
+    check_file_content(vfs, b, "AAAA", 4);
+
+    /* Replace + sync dir, no-replace to missing dest, sync-dir-only. */
+    CHECK_ERR(vfs->rename(vfs, b, a, OS_RENAME_REPLACE | OS_RENAME_SYNC_DIR), OS_OK);
+    CHECK_ERR(vfs->rename(vfs, a, b, OS_RENAME_SYNC_DIR), OS_OK);
+    CHECK_ERR(vfs->rename(vfs, b, a, OS_RENAME_SYNC_DIR), OS_OK);
+    check_file_content(vfs, a, "AAAA", 4);
+
+    /* Prepare c="CCCC" for failure-path checks. */
+    CHECK_ERR(vfs->open(vfs, c, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->write(f, "CCCC", 4, 0), 4);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+
+    /* Missing source fails without touching the existing destination. */
+    CHECK_ERR(vfs->rename(vfs, missing, c, OS_RENAME_REPLACE), OS_NOTFOUND);
+    check_file_content(vfs, c, "CCCC", 4);
+
+    /* Missing destination parent fails without moving the source. */
+    CHECK_ERR(vfs->rename(vfs, c, no_parent, OS_RENAME_SYNC_DIR), OS_NOTFOUND);
+    check_file_content(vfs, c, "CCCC", 4);
+
+    /* Directory rename works and can flush the parent directory. */
+    CHECK_ERR(vfs->mkdir(vfs, dir1), OS_OK);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, dir1), OS_OK);
+    CHECK_ERR(vfs->rename(vfs, dir1, dir2, OS_RENAME_SYNC_DIR), OS_OK);
+    CHECK_ERR(vfs->path_info(vfs, dir2, &info), OS_OK);
+    CHECK(info.is_dir == 1);
+    CHECK(info.size == 0);
+    CHECK_ERR(vfs->rmdir(vfs, dir2), OS_OK);
+
+    CHECK_ERR(vfs->remove(vfs, a, 0), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, c, 0), OS_OK);
+    os_free_file(f);
+}
+
+static void test_parent_dir_sync(const os_vfs* vfs, const char* suffix) {
+    char dir[256], file[320], child[400], no_parent[384], orphan[256];
+    char slash_dir[260];
+    os_file* f = os_alloc_file(vfs);
+    int flags;
+
+    snprintf(dir, sizeof(dir), "test_vfs_%s_psdir", suffix);
+    snprintf(file, sizeof(file), "%s/data.bin", dir);
+    snprintf(child, sizeof(child), "%s/child", file);
+    snprintf(no_parent, sizeof(no_parent), "test_vfs_%s_no_such_dir/file", suffix);
+    snprintf(orphan, sizeof(orphan), "test_vfs_%s_orphan.dat", suffix);
+    snprintf(slash_dir, sizeof(slash_dir), "%s/", dir);
+    CHECK(f != NULL);
+
+    /* Parent sync after mkdir. */
+    CHECK_ERR(vfs->mkdir(vfs, dir), OS_OK);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, dir), OS_OK);
+
+    /* Parent sync after create, including a path with trailing slash. */
+    CHECK_ERR(vfs->open(vfs, file, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->write(f, "data", 4, 0), 4);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, file), OS_OK);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, slash_dir), OS_OK);
+
+    /* Missing target with an existing parent is fine (e.g. after remove). */
+    CHECK_ERR(vfs->sync_parent_dir(vfs, orphan), OS_OK);
+
+    /* Missing parent and non-directory parent are errors. */
+    CHECK_ERR(vfs->sync_parent_dir(vfs, no_parent), OS_NOTFOUND);
+    CHECK_ERR(vfs->sync_parent_dir(vfs, child), OS_NOTDIR);
+
+    /* remove(sync_dir=1) also exercises parent sync after unlink. */
+    CHECK_ERR(vfs->remove(vfs, file, 1), OS_OK);
+    CHECK_ERR(vfs->rmdir(vfs, dir), OS_OK);
+    os_free_file(f);
+}
+
+static void test_preallocate(const os_vfs* vfs, const char* suffix) {
+    char path[256];
+    os_file* f = os_alloc_file(vfs);
+    int flags;
+    int64_t size;
+    os_file_info info;
+    char buf[16];
+    int probe_rc, supported;
+
+    snprintf(path, sizeof(path), "test_vfs_%s_pre.dat", suffix);
+    CHECK(f != NULL);
+    CHECK_ERR(vfs->open(vfs, path, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+    CHECK_ERR(f->methods->preallocate(f, 0), OS_OK);
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+
+    /* Probe reservation support on an empty file. Linux filesystems without
+     * fallocate/posix_fallocate support (e.g. some 9p/drvfs/network mounts)
+     * contractually return OS_ERROR for unsupported reservation; skip only
+     * the reservation-specific size assertions there, while still checking
+     * argument/no-op/read-only/closed behavior below. Any unexpected code
+     * fails the test. */
+    probe_rc = f->methods->preallocate(f, 4096);
+    if (probe_rc != OS_OK && probe_rc != OS_ERROR) {
+        CHECK_ERR(probe_rc, OS_OK);
+    }
+    supported = (probe_rc == OS_OK);
+
+    /* Probe/no-op must never change logical size, whether supported or not. */
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+    CHECK_ERR(f->methods->file_info(f, &info), OS_OK);
+    CHECK(info.size == 0);
+
+    if (supported) {
+        CHECK_ERR(f->methods->write(f, "abcdef", 6, 0), 6);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 6);
+        /* Grow reservation without changing logical size or existing bytes. */
+        CHECK_ERR(f->methods->preallocate(f, 65536), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 6);
+        memset(buf, 0, sizeof(buf));
+        CHECK_ERR(f->methods->read(f, buf, 6, 0), 6);
+        CHECK(memcmp(buf, "abcdef", 6) == 0);
+        CHECK_ERR(f->methods->file_info(f, &info), OS_OK);
+        CHECK(info.size == 6);
+
+        /* Reservation smaller than current size is a no-op success. */
+        CHECK_ERR(f->methods->preallocate(f, 4), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 6);
+
+        CHECK_ERR(f->methods->truncate(f, 2), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 2);
+        CHECK_ERR(f->methods->preallocate(f, 32768), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 2);
+        CHECK_ERR(f->methods->write(f, "xyz", 3, 4096), 3);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 4099);
+        memset(buf, 0, sizeof(buf));
+        CHECK_ERR(f->methods->read(f, buf, 3, 4096), 3);
+        CHECK(memcmp(buf, "xyz", 3) == 0);
+    } else {
+        /* Unsupported filesystem: the failed probe must leave the file
+         * usable and unchanged, and no-op reservation (size <= current
+         * logical size) must still succeed without calling into the FS. */
+        CHECK_ERR(f->methods->write(f, "abcdef", 6, 0), 6);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 6);
+        memset(buf, 0, sizeof(buf));
+        CHECK_ERR(f->methods->read(f, buf, 6, 0), 6);
+        CHECK(memcmp(buf, "abcdef", 6) == 0);
+        CHECK_ERR(f->methods->preallocate(f, 4), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 6);
+        CHECK_ERR(f->methods->truncate(f, 2), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 2);
+        CHECK_ERR(f->methods->write(f, "xyz", 3, 4096), 3);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 4099);
+        CHECK_ERR(f->methods->preallocate(f, 4096), OS_OK);
+        CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+        CHECK(size == 4099);
+    }
+
+    CHECK_ERR(f->methods->preallocate(f, -1), OS_INVAL);
+    CHECK_ERR(f->methods->preallocate(NULL, 1), OS_INVAL);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(f->methods->preallocate(f, 4096), OS_ERROR);
+
+    /* Preallocate on a read-only handle is OS_READONLY. */
+    CHECK_ERR(vfs->open(vfs, path, f, OS_OPEN_READONLY, &flags), OS_OK);
+    CHECK_ERR(f->methods->preallocate(f, 4096), OS_READONLY);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, path, 0), OS_OK);
+    os_free_file(f);
+}
+
+static void test_lock_file_ladder(const os_vfs* vfs, const char* suffix) {
+    char path[256];
+    os_file* f = os_alloc_file(vfs);
+    int flags;
+    int64_t size;
+
+    snprintf(path, sizeof(path), "test_vfs_%s.lock", suffix);
+    CHECK(f != NULL);
+    CHECK_ERR(vfs->open(vfs, path, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+
+    /* Dedicated empty lock file: locks beyond EOF do not change file size. */
+    CHECK_ERR(f->methods->lock(f, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(f->methods->lock(f, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(f->methods->lock(f, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(f->methods->lock(f, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+    CHECK_ERR(f->methods->unlock(f, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(f->methods->unlock(f, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(f->methods->file_size(f, &size), OS_OK);
+    CHECK(size == 0);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, path, 0), OS_OK);
+    os_free_file(f);
+}
+
+static void test_readonly_removal_and_dir_sync(const os_vfs* vfs, const char* suffix) {
+    char file_path[256], dir_path[256];
+    os_file* f = os_alloc_file(vfs);
+    int flags, res;
+
+    snprintf(file_path, sizeof(file_path), "test_vfs_%s_ro.dat", suffix);
+    snprintf(dir_path, sizeof(dir_path), "test_vfs_%s_ro_dir", suffix);
+    CHECK(f != NULL);
+
+    /* Read-only file removal succeeds when the parent allows deletion. */
+    CHECK_ERR(vfs->open(vfs, file_path, f, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(f->methods->write(f, "x", 1, 0), 1);
+    CHECK_ERR(f->methods->close(f), OS_OK);
+    CHECK(test_make_file_readonly(file_path));
+    CHECK_ERR(vfs->remove(vfs, file_path, 0), OS_OK);
+    CHECK_ERR(vfs->access(vfs, file_path, OS_ACCESS_EXISTS, &res), OS_OK);
+    CHECK(res == 0);
+
+    /* Read-only dir: sync_dir works without modifying contents; remove(dir)
+     * reports OS_ISDIR; rmdir handles the READONLY attribute on Windows. */
+    CHECK_ERR(vfs->mkdir(vfs, dir_path), OS_OK);
+    CHECK(test_make_dir_readonly(dir_path));
+    CHECK_ERR(vfs->sync_dir(vfs, dir_path), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, dir_path, 0), OS_ISDIR);
+    CHECK_ERR(vfs->rmdir(vfs, dir_path), OS_OK);
+    test_restore_dir_writable(dir_path);
+    (void)vfs->rmdir(vfs, dir_path);
+    CHECK_ERR(vfs->access(vfs, dir_path, OS_ACCESS_EXISTS, &res), OS_OK);
+    CHECK(res == 0);
+    os_free_file(f);
+}
+
+static void make_unique_suffix(const os_vfs* vfs, char* out, size_t out_size) {
+    unsigned char rnd[8];
+    int64_t ms = 0;
+    int i;
+
+    memset(rnd, 0, sizeof(rnd));
+    (void)vfs->current_time_ms(vfs, &ms);
+    if (vfs->randomness(vfs, (int)sizeof(rnd), (char*)rnd) != OS_OK) {
+        for (i = 0; i < (int)sizeof(rnd); i++) {
+            rnd[i] = (unsigned char)(i + 1);
+        }
+    }
+    snprintf(out, out_size, "%lld_%02x%02x%02x%02x%02x%02x%02x%02x",
+             (long long)ms,
+             rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
 }
 
 int main(void) {
     const os_vfs* vfs = os_default_vfs();
     os_file* file;
     os_file_info info;
-    char path[128];
+    char path[192];
+    char invalid_path[192];
+    char dir_path[192];
+    char suffix[64];
     int64_t now;
     int flags;
 
@@ -301,16 +862,26 @@ int main(void) {
         printf("FAIL: cannot stat .\n");
         return 1;
     }
-    snprintf(path, sizeof(path), "test_vfs_file.dat");
+    make_unique_suffix(vfs, suffix, sizeof(suffix));
+    snprintf(path, sizeof(path), "test_vfs_%s.dat", suffix);
+    snprintf(invalid_path, sizeof(invalid_path), "test_vfs_%s_inv.dat", suffix);
+    snprintf(dir_path, sizeof(dir_path), "test_vfs_%s_dir", suffix);
     (void)flags;
 
+    test_invalid_args(vfs, invalid_path);
     test_basic_io(vfs, path);
+    test_lock_state_single(vfs, path);
 #ifdef _WIN32
     test_two_handles(vfs, path);
 #else
     test_posix_cross_process(vfs, path);
 #endif
-    test_paths_and_dirs(vfs, ".");
+    test_rename(vfs, suffix);
+    test_parent_dir_sync(vfs, suffix);
+    test_preallocate(vfs, suffix);
+    test_lock_file_ladder(vfs, suffix);
+    test_readonly_removal_and_dir_sync(vfs, suffix);
+    test_paths_and_dirs(vfs, ".", dir_path);
     test_remove(vfs, path);
     os_free_file(file);
 
