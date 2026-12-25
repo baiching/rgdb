@@ -883,17 +883,19 @@ static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
 }
 
 /* Opens directory wdir with FILE_FLAG_BACKUP_SEMANTICS and flushes it.
- * Reports open, non-directory, and flush failures rather than claiming
+ * Reports open, non-directory and flush failures rather than claiming
  * durability. */
 static int win_sync_dir_wide(const wchar_t* wdir) {
     HANDLE hdir;
     BY_HANDLE_FILE_INFORMATION info;
     DWORD saved_err;
 
+    // opens a handle to wdir with write access
     hdir = CreateFileW(wdir, GENERIC_WRITE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                        NULL, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
     if (hdir == INVALID_HANDLE_VALUE) {
         saved_err = GetLastError();
         return win_path_err_to_os(wdir, saved_err);
@@ -904,12 +906,14 @@ static int win_sync_dir_wide(const wchar_t* wdir) {
         CloseHandle(hdir);
         return win32_err_to_os(saved_err);
     }
+
+    // if FILE_ATTRIBUTE_DIRECTORY is missing, returns error
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         CloseHandle(hdir);
         return OS_NOTDIR;
     }
 
-    if (!FlushFileBuffers(hdir)) {
+    if (!FlushFileBuffers(hdir)) { //if flush was a failure clean and return error
         saved_err = GetLastError();
         CloseHandle(hdir);
         return win32_err_to_os(saved_err);
@@ -1262,8 +1266,8 @@ static int win_vfs_sync_dir(const os_vfs* vfs, const char* path) {
     return rc;
 }
 
-/* Flushes the canonicalized parent directory of path (after create/mkdir/
- * remove/rename). Missing or non-directory parent -> OS_NOTFOUND/OS_NOTDIR. */
+/* Flushes the canonicalized parent directory of path (after create/mkdir/remove/rename).
+ * Missing or non-directory parent -> OS_NOTFOUND/OS_NOTDIR. */
 static int win_vfs_sync_parent_dir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
     wchar_t* wparent = NULL;
@@ -1282,9 +1286,14 @@ static int win_vfs_sync_parent_dir(const os_vfs* vfs, const char* path) {
     return rc;
 }
 
-/* Resolves wpath to a canonical absolute path, following symlinks for
- * existing paths via GetFinalPathNameByHandleW. Missing paths fall back to
- * lexical GetFullPathNameW normalization (matching POSIX realpath fallback). */
+/* Resolves wpath to a fully canonical wide path in *out_path.
+ * 
+ * Opens a handle to the target and asks Windows for its final path
+ * (symlinks, 8.3 names, etc. resolved). 
+ * 
+ * If the target doesn't exist yet, 
+ * falls back to plain string normalization via win_abs_path_w.
+ * Returns an allocated string; caller frees. */
 static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
     HANDLE h;
     DWORD err, cap, len;
@@ -1292,83 +1301,108 @@ static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
 
     *out_path = NULL;
 
-    h = CreateFileW(wpath, 0,
+    // to open a file
+    h = CreateFileW(wpath, 0, // it's zero because we only use it to handle filepaths, not files
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
     if (h == INVALID_HANDLE_VALUE) {
         err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
             err == ERROR_DIRECTORY) {
-            return win_abs_path_w(wpath, out_path);
+            return win_abs_path_w(wpath, out_path); // if handle failed, this just returns abosolute path
         }
-        return win_path_err_to_os(wpath, err);
+        return win_path_err_to_os(wpath, err); // if only error is not file or path related, we return error
     }
 
-    cap = 512;
+    // if handle is valid
+    cap = 512;      // arbitary number 
     buf = NULL;
-    for (;;) {
+
+    // repeat untill the the conditions are met
+    while (1) {
         buf = (wchar_t*)malloc((size_t)cap * sizeof(wchar_t));
+
+        // return when malloc fails
         if (buf == NULL) {
             CloseHandle(h);
             return OS_NOMEM;
         }
+
+        // retrives the file and gives it to buf
         len = GetFinalPathNameByHandleW(h, buf, cap,
                                         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        if (len == 0) {
+        
+        if (len == 0) { // if its zero means, some error happened
             err = GetLastError();
             free(buf);
             CloseHandle(h);
             return win32_err_to_os(err);
         }
+
+        // if len is smaller than cap than we already have our data in buffer
+        // so, we break
         if (len < cap) break;
-        free(buf);
+
+        free(buf); // free the buff as its too small for the data
         buf = NULL;
-        cap = len + 1;
+        cap = len;  // replace the original cap with actual length
     }
     CloseHandle(h);
 
+    assert(buf != NULL); // to check if empty buffer is being fed
+
     /* Strip the Win32 extended prefix so callers see a normal drive-qualified
      * or UNC path. */
-    if (len >= 8 && wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) {
-        memmove(buf + 2, buf + 8, (len - 8 + 1) * sizeof(wchar_t));
-        len -= 6;
-    } else if (len >= 7 && wcsncmp(buf, L"\\\\?\\", 4) == 0 &&
-               buf[5] == L':' && buf[6] == L'\\') {
-        memmove(buf, buf + 4, (len - 4 + 1) * sizeof(wchar_t));
+    if (len >= 8 && wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0) { //lengths of prefixes are 8 or 7
+        
+        memmove(buf + 2, buf + 8, (len - 8 + 1) * sizeof(wchar_t)); // buf+2 leaves room for leading \\ and buf+8 skips prefixes, finally final remaining count
+        len -= 6; // removed 8 charater and added \\ as 2 char extra
+    } 
+    
+    else if (len >= 7 && wcsncmp(buf, L"\\\\?\\", 4) == 0 &&
+               buf[5] == L':' && buf[6] == L'\\' // validation check to ensure its not part of the offset
+        ) {
+        memmove(buf, buf + 4, (len - 4 + 1) * sizeof(wchar_t)); // beacause \\?\ 4 characters
         len -= 4;
     }
+
     assert(buf[len] == L'\0');
     *out_path = buf;
     return OS_OK;
 }
 
-/* Resolves path to an absolute, drive-qualified UTF-8 path. Requires the
- * full result plus NUL to fit in n_out bytes; otherwise returns OS_INVAL
- * without truncating. */
+/* Because sometimes paths are relative or messy, this Resolves path to an absolute, 
+ * drive-qualified UTF-8 path and copies it to z_out.
+ * Requires the full result plus NUL to fit in n_out bytes; 
+ * otherwise returns OS_INVAL without truncating. */
 static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out, char* z_out) {
     wchar_t* wpath;
-    wchar_t* wfull;
+    wchar_t* wfull; /* here the result will be stored */
     char* utf8;
     int len, rc;
     (void)vfs;
+
     if (path == NULL || z_out == NULL || n_out <= 0) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    if (wpath == NULL) return win32_err_to_os(GetLastError()); /* checks if the conversion failed */
 
-    rc = win_canonical_path_w(wpath, &wfull);
+    /*this returns OS_* code */
+    rc = win_canonical_path_w(wpath, &wfull);   // resolves wpath
     free(wpath);
     if (rc != OS_OK) return rc;
 
-    utf8 = wide_to_utf8(wfull, &len);
+    utf8 = wide_to_utf8(wfull, &len);       // translate back to write in output buffer
     free(wfull);
     if (utf8 == NULL) return win32_err_to_os(GetLastError());
 
-    if (len + 1 > n_out) {
+    if (len >= n_out) { // avoids overflow issues
         free(utf8);
         return OS_INVAL;
     }
+
     memcpy(z_out, utf8, (size_t)len + 1);
     free(utf8);
     return OS_OK;
@@ -1421,7 +1455,7 @@ static int win_vfs_current_time_ms(const os_vfs* vfs, int64_t* out_ms) {
     FILETIME ft;
     (void)vfs;
 
-    assert(out_ms != NULL);
+    //assert(out_ms != NULL);
     if (out_ms == NULL) {
         LOG("out_ms variable can't be NULL.\n");
         return OS_INVAL;
