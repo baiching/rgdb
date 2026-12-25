@@ -32,7 +32,7 @@ void log_msg(const char* file, int line, const char* func, const char* fmt, ...)
 
     if (n < 0) return;
     size_t used = 0;
-    if (n < sizeof(buf))
+    if ((size_t)n < sizeof(buf))
     {
         used = n;
     }

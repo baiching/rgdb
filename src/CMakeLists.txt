@@ -1,8 +1,10 @@
 set(headers "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
+add_subdirectory(common)
 add_subdirectory(storage)
 add_subdirectory(os)
 target_link_libraries(storage PUBLIC os)
+target_link_libraries(os PUBLIC common)
 
 # ---------------------------------------------------------------------------
 # rgdb_headers : the target that publishes src/include to everyone else.
@@ -25,6 +27,7 @@ target_sources(rgdb_headers INTERFACE
   "${headers}/common/c89atomic.h"
   "${headers}/common/c89thread.h"
   "${headers}/common/tinycthread.h"
+  "${headers}/common/logger.h"
   "${headers}/os/os.h"
   "${headers}/os/os_win.h"
   "${headers}/os/os_linux.h"
@@ -39,8 +42,8 @@ target_sources(rgdb_headers INTERFACE
 )
 
 if(RGDB_HAVE_PG_QUERY)
-  add_executable(rgdb "rgdb.c" "common/logger.c" "common/tinycthread.c")
-  target_link_libraries(rgdb PRIVATE storage os rgdb_headers "${PG_QUERY_LIBRARY}")
+  add_executable(rgdb "rgdb.c")
+  target_link_libraries(rgdb PRIVATE storage os common rgdb_headers "${PG_QUERY_LIBRARY}")
   target_include_directories(rgdb PRIVATE "${PG_QUERY_INCLUDE_DIR}")
   rgdb_apply_c11_warnings(rgdb)
 
