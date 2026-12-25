@@ -1375,7 +1375,8 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
 }
 
 /* Fills z_out with n_byte bytes from the system-preferred CSPRNG.
- * n_byte == 0 is a no-op; BCrypt NTSTATUS values are mapped to OS_*. */
+ * if n_byte == 0, NO operations and function will return; 
+ * BCrypt NTSTATUS values are mapped to OS_*. */
 static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     NTSTATUS status;
     (void)vfs;
@@ -1387,10 +1388,8 @@ static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     if (!BCRYPT_SUCCESS(status)) {
         /* BCryptGenRandom returns NTSTATUS, not Win32 error. Map common codes. */
         switch (status) {
-            case 0xC0000017:   /* STATUS_NO_MEMORY */
-                return OS_NOMEM;
-            case 0xC0000008:   /* STATUS_INVALID_HANDLE */
-            case 0xC000000D:   /* STATUS_INVALID_PARAMETER */
+            case STATUS_INVALID_HANDLE:   /* This one probably won't be reached as we passed hAlgorithm param as null */
+            case STATUS_INVALID_PARAMETER:   /* STATUS_INVALID_PARAMETER */
                 return OS_INVAL;
             default:
                 return OS_ERROR;
@@ -1399,10 +1398,15 @@ static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     return OS_OK;
 }
 
-/* Sleeps for at least microseconds, rounded up to Win32's millisecond
- * granularity. Negative durations are rejected. */
+/* Sleeps for at least microseconds,
+ * rounded up to Win32's millisecond as Sleep() functions requirements
+ * granularity.
+ * Negative durations are rejected. */
 static int win_vfs_sleep(const os_vfs* vfs, int microseconds) {
+    // even though we don't use it, we want vfs pointer to be valid
+    assert(vfs != NULL);
     (void)vfs;
+
     if (microseconds < 0) return OS_INVAL;
     if (microseconds > 0) {
         Sleep((DWORD)(((int64_t)microseconds + 999) / 1000));
