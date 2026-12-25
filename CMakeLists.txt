@@ -4,8 +4,39 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 project(rgdb LANGUAGES C)
 
 option(RGDB_BUILD_TESTS "Build the rgdb test executables" ON)
+option(RGDB_ENABLE_SANITIZERS "Build with AddressSanitizer (and UBSan where supported)" ON)
 
 include(CTest)
+
+if(RGDB_ENABLE_SANITIZERS)
+  if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_compile_options(/fsanitize=address)
+      string(REGEX REPLACE "/RTC[0-9]?" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+    endif()
+  elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+    # clang-cl ASan rejects the debug CRT (/MDd) and /RTC; use the release CRT.
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+      set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+      add_compile_options(-fsanitize=address)
+      string(REGEX REPLACE "[-/]RTC[0-9]?" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+      # CMake links clang-cl targets with lld-link directly, so add the ASan
+      # runtime libraries that clang-cl would normally link automatically.
+      execute_process(COMMAND "${CMAKE_C_COMPILER}" -print-resource-dir
+                      OUTPUT_VARIABLE RGDB_CLANG_RESOURCE_DIR
+                      OUTPUT_STRIP_TRAILING_WHITESPACE)
+      set(RGDB_ASAN_LIB_DIR "${RGDB_CLANG_RESOURCE_DIR}/lib/windows")
+      add_link_options(
+        "${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.lib"
+        "/include:__asan_seh_interceptor"
+        "/wholearchive:${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic_runtime_thunk-x86_64.lib"
+      )
+    endif()
+  else()
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+  endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Shared C11 / warning configuration. Applied to every compiled target (os,
@@ -17,22 +48,26 @@ function(rgdb_apply_c11_warnings target)
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
   )
-  if(MSVC)
+  if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(${target} PRIVATE
       /W4
+      /WX
+      /permissive-
       /std:c11
       /experimental:c11atomics
     )
     target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
   elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
-    # Specific flags for clang-cl
+    # clang-cl accepts MSVC warning flags; GCC-style -Wall maps to clang's
+    # everything warning set under the clang-cl driver.
     target_compile_options(${target} PRIVATE
-      -ffreestanding
-      -fno-ms-compatibility
-      -std=c11
+      /W4
+      /WX
     )
+    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
   else()
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(${target} PRIVATE
+      -Wall -Wextra -Wpedantic -Werror -Wshadow -Wformat=2)
   endif()
 endfunction()
 
