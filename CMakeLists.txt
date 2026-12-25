@@ -130,6 +130,12 @@ if(RGDB_BUILD_TESTS AND BUILD_TESTING)
   set(RGDB_TESTS test_vfs test_clock_lru test_pager_btree test_mwal test_format)
   foreach(rgdb_test IN LISTS RGDB_TESTS)
     rgdb_apply_c11_warnings(${rgdb_test})
+    if(RGDB_ASAN_LIB_DIR)
+      add_custom_command(TARGET ${rgdb_test} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.dll"
+                "$<TARGET_FILE_DIR:${rgdb_test}>")
+    endif()
     set(rgdb_test_dir "${CMAKE_BINARY_DIR}/test-work/${rgdb_test}")
     file(MAKE_DIRECTORY "${rgdb_test_dir}")
     add_test(NAME ${rgdb_test}
