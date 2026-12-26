@@ -240,15 +240,27 @@ static int64_t win_filetime_to_unix_ms(const FILETIME* ft) {
     return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000);
 }
 
-/* Fills os_file_info from open-handle metadata. NOTE: is_readonly uses the
+/* Fills os_file_info from open-handle metadata. 
+ * 
+ *
+ * NOTE: is_readonly uses the
  * FILE_ATTRIBUTE_READONLY bit; NTFS ACLs are not consulted (checking them
  * would require the security APIs, outside this module's scope). */
 static void win_bh_to_file_info(const BY_HANDLE_FILE_INFORMATION* bh,
                                 os_file_info* out_info) {
-    int is_dir = (bh->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-    out_info->size = is_dir ? 0
-                            : (((int64_t)bh->nFileSizeHigh << 32) |
-                               (int64_t)bh->nFileSizeLow);
+
+    int is_dir = (bh->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0; // checking if its a file attribute directory
+
+    if (is_dir == 1) {
+        out_info->size = 0;
+    }
+    else {
+        
+        int64_t high = (int64_t)bh->nFileSizeHigh << 32; // convert to 64 bits first, then move 32 bits to the left
+        int64_t low = (int64_t)bh->nFileSizeLow;
+        out_info->size = high + low;
+    }
+
     out_info->mtime_ms = win_filetime_to_unix_ms(&bh->ftLastWriteTime);
     out_info->is_dir = is_dir;
     out_info->is_readonly = (bh->dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 1 : 0;
@@ -832,10 +844,10 @@ static int win_parent_dir_w(const wchar_t* wabs, wchar_t** out_parent) {
     return OS_OK;
 }
 
-/* Derives and canonicalizes the parent directory of wpath. Trailing
- * separators are ignored; a root path has no parent -> OS_INVAL. The parent
- * must exist and be a directory (OS_NOTFOUND/OS_NOTDIR otherwise). Symlinks
- * and junctions in the parent are followed via GetFinalPathNameByHandleW. */
+/* Derives and canonicalizes the parent directory of wpath. 
+ * Trailing separators are ignored; a root path has no parent -> OS_INVAL.
+ * The parent must exist and be a directory (OS_NOTFOUND/OS_NOTDIR otherwise). 
+ * Symlinks and junctions in the parent are followed via GetFinalPathNameByHandleW. */
 static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
     wchar_t* wabs = NULL;
     wchar_t* wparent = NULL;
@@ -875,10 +887,12 @@ static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
         free(wcanon);
         return rc;
     }
+
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
         free(wcanon);
         return OS_NOTDIR;
     }
+
     *out_parent = wcanon;
     return OS_OK;
 }
@@ -929,7 +943,7 @@ static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
     
     if (RemoveDirectoryW(wpath)) {
         return TRUE;
-            }
+    }
 
     DWORD err = GetLastError();
 
@@ -939,7 +953,7 @@ static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
         DWORD attrs = GetFileAttributesW(wpath);
 
         BOOL readOnlyDir = attrs != INVALID_FILE_ATTRIBUTES &&
-            (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                            (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
                             (attrs & FILE_ATTRIBUTE_READONLY);
 
         if (readOnlyDir) {
@@ -953,8 +967,6 @@ static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
                 /* Retry failed: save new error and restore original read-only attribute */
                 err = GetLastError();
                 (void)SetFileAttributesW(wpath, attrs);
-                *out_err = err;
-                return FALSE;
             }
         }
     }
@@ -991,12 +1003,12 @@ static int win_vfs_remove_file(const os_vfs* vfs, const char* path, int sync_dir
     if (DeleteFileW(wpath)) {
         goto Sync;
     }
-
+    
     saved_err = GetLastError();
     // if aceess denied
-        if (saved_err == ERROR_ACCESS_DENIED) {
+    if (saved_err == ERROR_ACCESS_DENIED) {
 
-            DWORD attrs = GetFileAttributesW(wpath);
+        DWORD attrs = GetFileAttributesW(wpath);
 
         if (attrs != INVALID_FILE_ATTRIBUTES) {
 
@@ -1018,9 +1030,6 @@ static int win_vfs_remove_file(const os_vfs* vfs, const char* path, int sync_dir
 
             }
         }
-        free(wparent);
-        free(wpath);
-        return rc;
     }
 
     rc = win_path_err_to_os(wpath, saved_err);
@@ -1032,20 +1041,15 @@ static int win_vfs_remove_file(const os_vfs* vfs, const char* path, int sync_dir
     }
 
 cleanup:
-        free(wparent);
-        if (rc != OS_OK) {
-            free(wpath);
-            return rc;
-        }
-    }
-
+    free(wparent);
     free(wpath);
-    return OS_OK;
+    return rc;
 }
 
 /* Atomic rename (os.h flags). */
 static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
                           const char* new_path, int flags) {
+
     wchar_t* wold = NULL;
     wchar_t* wnew = NULL;
     wchar_t* wold_dir = NULL;
@@ -1070,7 +1074,6 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
         return OS_INVAL;
 
     }
-    if (flags & ~(OS_RENAME_REPLACE | OS_RENAME_SYNC_DIR)) return OS_INVAL;
 
     wold = utf8_to_wide(old_path, NULL);
     if (wold == NULL) {
@@ -1102,9 +1105,11 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
         // resolve for new name
         rc = win_resolve_parent_w(wnew, &wnew_dir);
         if (rc != OS_OK) {
+
             free(wold_dir);
             free(wold);
             free(wnew);
+
             return rc;
         }
     }
@@ -1116,6 +1121,7 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
 
     if (!MoveFileExW(wold, wnew, move_flags)) {
         DWORD err = GetLastError();
+
         if ((err == ERROR_PATH_NOT_FOUND || err == ERROR_DIRECTORY) &&
             (win_path_hits_nondir(wold) || win_path_hits_nondir(wnew))
             ) {
@@ -1168,7 +1174,7 @@ static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* o
     (void)vfs;
 
     if (path == NULL || out_res == NULL) {
-            return OS_INVAL;
+        return OS_INVAL;
     }
 
     // checking the flag
@@ -1209,34 +1215,31 @@ static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* o
     else {
         want = (GENERIC_READ | GENERIC_WRITE);
     }
-
+    
     // creating handle with either read or read+write permission
-        HANDLE h = CreateFileW(wpath, want,
+    HANDLE h = CreateFileW(wpath, want,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        free(wpath);
+    free(wpath);
 
     // if handle is valid closes the handle and sets out_res to 1
-        if (h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-            *out_res = 1;
-            return OS_OK;
-        }
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        *out_res = 1;
+        return OS_OK;
+    }
 
     // if handle is invalid, this is error handle block
-        DWORD err = GetLastError();
-        /* ACCESS_DENIED or SHARING_VIOLATION mean "no access"; other errors
-         * are real failures. */
-        if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
-            return OS_OK;
-        }
-        return win32_err_to_os(err);
+    DWORD err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
+        return OS_OK;
     }
+    return win32_err_to_os(err);
 }
 
 /* Queries path metadata through an open handle so symlinks are followed and
- * the result matches file_info (and POSIX stat). */
+ * the result matches file_info. */
 static int win_vfs_path_info(const os_vfs* vfs, const char* path, os_file_info* out_info) {
     wchar_t* wpath;
     HANDLE h;
@@ -1248,10 +1251,11 @@ static int win_vfs_path_info(const os_vfs* vfs, const char* path, os_file_info* 
     wpath = utf8_to_wide(path, NULL);
     if (wpath == NULL) return win32_err_to_os(GetLastError());
 
-    h = CreateFileW(wpath, 0,
+    h = CreateFileW(wpath, 0, // just a handle
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         rc = win_path_err_to_os(wpath, err);
@@ -1265,6 +1269,7 @@ static int win_vfs_path_info(const os_vfs* vfs, const char* path, os_file_info* 
         CloseHandle(h);
         return win32_err_to_os(err);
     }
+
     CloseHandle(h);
     win_bh_to_file_info(&bh, out_info);
     return OS_OK;
@@ -1279,10 +1284,14 @@ static int win_vfs_mkdir(const os_vfs* vfs, const char* path) {
     if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
-    if (!CreateDirectoryW(wpath, NULL)) {
+    if (wpath == NULL) {
+        return win32_err_to_os(GetLastError());
+    }
+
+    if (!CreateDirectoryW(wpath, NULL)) { // NULL means it inherits security from parent directory
         DWORD err = GetLastError();
         rc = win_path_err_to_os(wpath, err);
+        LOG("Directory creation failed. %s", GET_NAME(rc));
         free(wpath);
         return rc;
     }
@@ -1317,8 +1326,8 @@ static int win_vfs_rmdir(const os_vfs* vfs, const char* path) {
     return OS_OK;
 }
 
-/* Flushes a directory after resolving path to an absolute canonical directory
- * path. Reports failure instead of claiming durability on a best-effort basis. */
+/* Flushes a directory after resolving path to an absolute canonical directory path.
+ * Reports failure if fails. */
 static int win_vfs_sync_dir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
     wchar_t* wcanon = NULL;
@@ -1328,11 +1337,17 @@ static int win_vfs_sync_dir(const os_vfs* vfs, const char* path) {
     if (path == NULL) return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    if (wpath == NULL) {
+        return win32_err_to_os(GetLastError());
+    }
 
     rc = win_canonical_path_w(wpath, &wcanon);
     free(wpath);
-    if (rc != OS_OK) return rc;
+
+    if (rc != OS_OK) {
+        LOG("Path could not be resolved.");
+        return rc;
+    }
 
     rc = win_sync_dir_wide(wcanon);
     free(wcanon);
@@ -1350,11 +1365,20 @@ static int win_vfs_sync_parent_dir(const os_vfs* vfs, const char* path) {
     if (path == NULL || path[0] == '\0') return OS_INVAL;
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
-    rc = win_resolve_parent_w(wpath, &wparent);
+    if (wpath == NULL) {
+        LOG("Conversion failed.\n");
+        return win32_err_to_os(GetLastError());
+    }
+
+    rc = win_resolve_parent_w(wpath, &wparent); //resolve path
     free(wpath);
-    if (rc != OS_OK) return rc;
-    rc = win_sync_dir_wide(wparent);
+
+    if (rc != OS_OK) {
+        LOG("Parent could not be resolved.");
+        return rc;
+    }
+
+    rc = win_sync_dir_wide(wparent); //sync resolved path
     free(wparent);
     return rc;
 }
@@ -1384,8 +1408,10 @@ static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
         err = GetLastError();
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
             err == ERROR_DIRECTORY) {
+            LOG("opening file has failed. returning abosolute path instead\n");
             return win_abs_path_w(wpath, out_path); // if handle failed, this just returns abosolute path
         }
+        LOG("opening file has failed. returning the ERROR.\n");
         return win_path_err_to_os(wpath, err); // if only error is not file or path related, we return error
     }
 
@@ -1399,6 +1425,7 @@ static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
 
         // return when malloc fails
         if (buf == NULL) {
+            LOG("malloc has failed.\n");
             CloseHandle(h);
             return OS_NOMEM;
         }
@@ -1408,6 +1435,7 @@ static int win_canonical_path_w(const wchar_t* wpath, wchar_t** out_path) {
                                         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
         
         if (len == 0) { // if its zero means, some error happened
+            LOG("GetFinalPathNameByHandleW has failed.\n");
             err = GetLastError();
             free(buf);
             CloseHandle(h);
@@ -1457,10 +1485,16 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
     int len, rc;
     (void)vfs;
 
-    if (path == NULL || z_out == NULL || n_out <= 0) return OS_INVAL;
+    if (path == NULL || z_out == NULL || n_out <= 0) {
+        LOG("Invalid input.\n");
+        return OS_INVAL;
+    }
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError()); /* checks if the conversion failed */
+    if (wpath == NULL) {
+        LOG("path covertion to wide failed.\n");
+        return win32_err_to_os(GetLastError()); /* checks if the conversion failed */
+    }
 
     /*this returns OS_* code */
     rc = win_canonical_path_w(wpath, &wfull);   // resolves wpath
@@ -1473,6 +1507,7 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
 
     if (len >= n_out) { // avoids overflow issues
         free(utf8);
+        LOG("Buffer overflow.\n");
         return OS_INVAL;
     }
 
@@ -1487,7 +1522,11 @@ static int win_vfs_full_pathname(const os_vfs* vfs, const char* path, int n_out,
 static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
     NTSTATUS status;
     (void)vfs;
-    if (n_byte < 0 || (n_byte > 0 && z_out == NULL)) return OS_INVAL;
+    if (n_byte < 0 || (n_byte > 0 && z_out == NULL)) {
+        LOG("INAVID input.\n");
+        return OS_INVAL;
+    }
+
     if (n_byte == 0) return OS_OK;
 
     status = BCryptGenRandom(NULL, (PUCHAR)z_out, (ULONG)n_byte,
@@ -1497,8 +1536,10 @@ static int win_vfs_randomness(const os_vfs* vfs, int n_byte, char* z_out) {
         switch (status) {
             case STATUS_INVALID_HANDLE:   /* This one probably won't be reached as we passed hAlgorithm param as null */
             case STATUS_INVALID_PARAMETER:   /* STATUS_INVALID_PARAMETER */
+                LOG("BCrypt has failed.\n");
                 return OS_INVAL;
             default:
+                LOG("BCrypt has failed.\n");
                 return OS_ERROR;
         }
     }
@@ -1554,7 +1595,7 @@ static const os_vfs rgdb_os_win_vfs = {
     1024,                    /* max_pathname: roomy for \\?\-prefixed paths */
     NULL,                    /* app_data */
     win_vfs_open,
-    win_vfs_remove,
+    win_vfs_remove_file,
     win_vfs_rename,
     win_vfs_access,
     win_vfs_full_pathname,
