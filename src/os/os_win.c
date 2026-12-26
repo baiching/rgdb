@@ -924,45 +924,33 @@ static int win_sync_dir_wide(const wchar_t* wdir) {
     return OS_OK;
 }
 
-/* Deletes a file, clearing FILE_ATTRIBUTE_READONLY and retrying if the first
- * DeleteFileW is denied because of that attribute. Restores the attribute if
- * the retry fails so a failed removal does not silently change metadata. */
-static BOOL win_delete_file_w(const wchar_t* wpath, DWORD* out_err) {
-    DWORD err;
-    if (DeleteFileW(wpath)) return TRUE;
-    err = GetLastError();
-    if (err == ERROR_ACCESS_DENIED) {
-        DWORD attrs = GetFileAttributesW(wpath);
-        if (attrs != INVALID_FILE_ATTRIBUTES &&
-            !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-            (attrs & FILE_ATTRIBUTE_READONLY)) {
-            if (SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY)) {
-                if (DeleteFileW(wpath)) return TRUE;
-                err = GetLastError();
-                (void)SetFileAttributesW(wpath, attrs);
-                *out_err = err;
-                return FALSE;
-            }
-        }
-    }
-    *out_err = err;
-    return FALSE;
-}
-
-/* Removes a directory, clearing FILE_ATTRIBUTE_READONLY and retrying if the
- * first RemoveDirectoryW is denied because of that attribute. Restores the
- * attribute if the retry fails. */
+/* Removes a directory. */
 static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
-    DWORD err;
-    if (RemoveDirectoryW(wpath)) return TRUE;
-    err = GetLastError();
+    
+    if (RemoveDirectoryW(wpath)) {
+        return TRUE;
+            }
+
+    DWORD err = GetLastError();
+
+    // if acess denied
     if (err == ERROR_ACCESS_DENIED) {
+
         DWORD attrs = GetFileAttributesW(wpath);
-        if (attrs != INVALID_FILE_ATTRIBUTES &&
+
+        BOOL readOnlyDir = attrs != INVALID_FILE_ATTRIBUTES &&
             (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-            (attrs & FILE_ATTRIBUTE_READONLY)) {
+                            (attrs & FILE_ATTRIBUTE_READONLY);
+
+        if (readOnlyDir) {
+
             if (SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY)) {
-                if (RemoveDirectoryW(wpath)) return TRUE;
+
+                if (RemoveDirectoryW(wpath)) {
+                    return TRUE;
+                }
+
+                /* Retry failed: save new error and restore original read-only attribute */
                 err = GetLastError();
                 (void)SetFileAttributesW(wpath, attrs);
                 *out_err = err;
@@ -970,6 +958,7 @@ static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
             }
         }
     }
+
     *out_err = err;
     return FALSE;
 }
