@@ -409,8 +409,7 @@ static int win_file_write(os_file* file, const void* buf, int amount, int64_t of
     return written;
 }
 
-/* Resizes the file to size bytes. Requires a writable handle. Uses
- * FileEndOfFileInfo so the shared file pointer is not moved. */
+/* Resizes the file to size bytes. Requires a writable handle. */
 static int win_file_truncate(os_file* file, int64_t size) {
     win_file* p = (win_file*)file;
     FILE_END_OF_FILE_INFO eof;
@@ -429,8 +428,7 @@ static int win_file_truncate(os_file* file, int64_t size) {
 }
 
 /* Reserves FileAllocationInfo space without changing the logical EOF (the
- * documented cross-platform preallocate contract in os.h). If size is not
- * larger than the current logical size it succeeds as a no-op. */
+ * documented cross-platform preallocate contract in os.h).  */
 static int win_file_preallocate(os_file* file, int64_t size) {
     win_file* p = (win_file*)file;
     LARGE_INTEGER current;
@@ -511,9 +509,7 @@ static int win_unlock_all_locks(win_file* p) {
 }
 
 /* Acquires lock_type on top of the currently held level (SQLite-style ladder:
- * SHARED -> RESERVED -> PENDING -> EXCLUSIVE, each step requires the one below).
- * Returns OS_OK, OS_BUSY on contention, a mapped OS_* error on OS failure,
- * OS_ERROR on ladder misuse, or OS_INVAL for an invalid level. */
+ * SHARED -> RESERVED -> PENDING -> EXCLUSIVE, each step requires the one below). */
 static int win_file_lock(os_file* file, int lock_type) {
     win_file* p = (win_file*)file;
     int rc;
@@ -606,6 +602,8 @@ static int win_file_lock(os_file* file, int lock_type) {
 }
 
 /* Downgrades to lock_type, releasing every lock level above it.
+* 
+* Note:
  * unlock(NONE) releases all lock ranges regardless of recorded state, so a
  * handle with a previously leaked lock can still be cleaned up, and only
  * records NONE when every release succeeds. Returns OS_OK, or a mapped OS_*;
@@ -618,56 +616,73 @@ static int win_file_unlock(os_file* file, int lock_type) {
     if (p == NULL) return OS_INVAL;
     if (p->h == NULL) return OS_ERROR;
     assert(p->lock_type >= OS_LOCK_NONE && p->lock_type <= OS_LOCK_EXCLUSIVE);
-    if (lock_type < OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_INVAL;
 
-    if (lock_type == OS_LOCK_NONE) {
-        rc = win_unlock_all_locks(p);
-        if (rc != OS_OK) return rc;
-        p->lock_type = OS_LOCK_NONE;
-        return OS_OK;
+    if (lock_type < OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) {
+        return OS_INVAL;
     }
+
+    // already unlocked
     if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) {
         return OS_OK;
     }
 
+    // fully unlock to OS_LOCK_NONE
+    if (lock_type == OS_LOCK_NONE) {
+        rc = win_unlock_all_locks(p);
 
-    /* EXCLUSIVE: drop the region lock; every lower level still holds SHARED,
-     * so re-acquire our shared lock on the way down. The result is the
-     * PENDING state (region shared lock plus PENDING/RESERVED bytes). */
+        if (rc != OS_OK) 
+            return rc;
+
+        p->lock_type = OS_LOCK_NONE;
+        return OS_OK;
+    }
+
+
+    /* EXCLUSIVE to PENDING */
     if (p->lock_type == OS_LOCK_EXCLUSIVE) {
         rc = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
+
         if (rc != OS_OK) {
             /* Can't drop exclusive lock: state unchanged. */
             return rc;
         }
-        /* Re-acquire shared lock. */
-        rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE, 0,
-                             WIN_LOCK_TIMEOUT_MS);
+
+        /* Re-acquire shared lock. blocks new readers, so no wait */
+        rc = win_lock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE, 0, 0);
         if (rc != OS_OK) {
-            /* We lost the region lock entirely. Release PENDING/RESERVED (and
-             * any shared lock) before recording NONE. */
-            int cleanup_rc = win_unlock_all_locks(p);
+            int cleanup_rc = win_unlock_all_locks(p); /* if lost the region lock entirely. Release PENDING/RESERVED (and any shared lock) before recording NONE. */
+
             if (cleanup_rc == OS_OK) {
                 p->lock_type = OS_LOCK_NONE;
             }
+
             return OS_ERROR;
         }
+
         p->lock_type = OS_LOCK_PENDING;
-        if (lock_type >= OS_LOCK_PENDING) return OS_OK;
+        if (lock_type >= OS_LOCK_PENDING) 
+            return OS_OK;
     }
 
-    /* Release bytes above the requested level, updating the recorded state as
-     * each individual OS unlock succeeds. */
+    /* downgrade PENDING to RESERVED. */
     if (p->lock_type == OS_LOCK_PENDING && lock_type < OS_LOCK_PENDING) {
         rc = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
-        if (rc != OS_OK) return rc;
+        if (rc != OS_OK) 
+            return rc;
+
         p->lock_type = OS_LOCK_RESERVED;
     }
+
+    // change RESERVED to SHARED
     if (p->lock_type == OS_LOCK_RESERVED && lock_type < OS_LOCK_RESERVED) {
         rc = win_unlock_region(p->h, OS_LOCK_RESERVED_BYTE, 1);
-        if (rc != OS_OK) return rc;
+
+        if (rc != OS_OK) 
+            return rc;
+
         p->lock_type = OS_LOCK_SHARED;
     }
+
     return OS_OK;
 }
 
