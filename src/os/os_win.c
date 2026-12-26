@@ -683,7 +683,7 @@ static const os_io_methods win_io_methods = {
     win_file_preallocate
 };
 
-/* ---------------------------------------------------------------- vfs methods */
+/* vfs functions */
 
 /* Initialises caller-provided storage as a closed, unlocked win_file handle.
  * Safe to call on a buffer before open so failed opens leave close() valid. */
@@ -698,27 +698,41 @@ void os_win_init_file(os_file* file) {
 }
 
 /* Opens or creates path and initialises out_file (caller provides a buffer of
- * at least vfs->os_file_size bytes). out_file is reset before validation so a
- * failed open still leaves a valid closed handle. out_flags, if non-NULL,
- * receives the effective OS_OPEN_* flags. */
+ * at least vfs->os_file_size bytes).  */
 static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, int flags, int* out_flags) {
     win_file* p;
     wchar_t* wpath;
     DWORD access, disposition, attrs;
-    HANDLE h;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int rc = OS_OK;
 
     (void)vfs;
-    if (out_file != NULL) os_win_init_file(out_file);
-    if (path == NULL || out_file == NULL) return OS_INVAL;
-    if ((flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) == 0 ||
-        (flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE)) ==
-            (OS_OPEN_READONLY | OS_OPEN_READWRITE)) return OS_INVAL;
-    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) return OS_INVAL;
-    if (flags & ~(OS_OPEN_READONLY | OS_OPEN_READWRITE | OS_OPEN_CREATE | OS_OPEN_EXCLUSIVE))
+
+    // flag validation block
+    if (out_file != NULL) 
+        os_win_init_file(out_file);
+
+    if (path == NULL || out_file == NULL) 
         return OS_INVAL;
 
+    int flag_ = flags & (OS_OPEN_READONLY | OS_OPEN_READWRITE);
+    if (flag_ == 0 || flag_ == (OS_OPEN_READONLY | OS_OPEN_READWRITE)) {
+        return OS_INVAL;
+    }
+
+    if ((flags & OS_OPEN_EXCLUSIVE) && !(flags & OS_OPEN_CREATE)) {
+        return OS_INVAL;
+    }
+
+    int allowed_flags = OS_OPEN_READONLY | OS_OPEN_READWRITE | OS_OPEN_CREATE | OS_OPEN_EXCLUSIVE;
+    if ((flags & ~allowed_flags) != 0) {
+        return OS_INVAL;
+    }
+
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    if (wpath == NULL) {
+        return win32_err_to_os(GetLastError());
+    }
 
     access = (flags & OS_OPEN_READWRITE)
                  ? (GENERIC_READ | GENERIC_WRITE)
@@ -726,92 +740,110 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
 
     if (flags & OS_OPEN_EXCLUSIVE) {
         disposition = CREATE_NEW;         /* Must not exist. */
-    } else if (flags & OS_OPEN_CREATE) {
+    } 
+    else if (flags & OS_OPEN_CREATE) {
         disposition = OPEN_ALWAYS;        /* Create or open existing. */
-    } else {
+    } 
+    else {
         disposition = OPEN_EXISTING;
     }
 
-    /* Share everything: our own LockFileEx protocol coordinates writers and
-     * readers, so the sharing mode must not pre-empt it. */
+    // file handle block
+    /* Open the file (share everything; file locking handles concurrency)  */
     attrs = FILE_ATTRIBUTE_NORMAL;
     h = CreateFileW(wpath, access,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     NULL, disposition, attrs, NULL);
+
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        int rc;
-        /* Opening a directory without FILE_FLAG_BACKUP_SEMANTICS fails with
-         * ACCESS_DENIED; report it as OS_ISDIR rather than OS_PERM. */
+
+        /* Opening a directory without FILE_FLAG_BACKUP_SEMANTICS fails with ACCESS_DENIED; */
         if (err == ERROR_ACCESS_DENIED) {
+
             DWORD a = GetFileAttributesW(wpath);
-            if (a != INVALID_FILE_ATTRIBUTES &&
-                (a & FILE_ATTRIBUTE_DIRECTORY)) {
-                free(wpath);
-                return OS_ISDIR;
+
+            if ((a != INVALID_FILE_ATTRIBUTES) && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+                rc = OS_ISDIR;
+                goto cleanup;
             }
         }
         rc = win_path_err_to_os(wpath, err);
-        free(wpath);
-        return rc;
+        goto cleanup;
     }
-    free(wpath);
 
-    /* Verify the handle is not a directory (CREATE_NEW on a directory would
-     * have failed, but OPEN_ALWAYS/OPEN_EXISTING could succeed if called
-     * with FILE_FLAG_BACKUP_SEMANTICS, which we don't use here). */
-    {
-        BY_HANDLE_FILE_INFORMATION info;
-        if (GetFileInformationByHandle(h, &info)) {
-            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                CloseHandle(h);
-                return OS_ISDIR;
-            }
+    /* Verify the handle is not a directory  */
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileInformationByHandle(h, &info)) {
+
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            rc = OS_ISDIR;
+            goto cleanup;
         }
     }
 
+    // populate
     p = (win_file*)out_file;
     p->h = h;
     p->writable = (flags & OS_OPEN_READWRITE) != 0;
+    h = INVALID_HANDLE_VALUE;
 
-    if (out_flags) {
+    if (out_flags != NULL) {
         *out_flags = (flags & OS_OPEN_READWRITE) ? OS_OPEN_READWRITE : OS_OPEN_READONLY;
-        if (flags & OS_OPEN_CREATE)    *out_flags |= OS_OPEN_CREATE;
-        if (flags & OS_OPEN_EXCLUSIVE) *out_flags |= OS_OPEN_EXCLUSIVE;
+
+        if (flags & OS_OPEN_CREATE) {
+            *out_flags |= OS_OPEN_CREATE;
+        }
+
+        if (flags & OS_OPEN_EXCLUSIVE) {
+            *out_flags |= OS_OPEN_EXCLUSIVE;
+        }
     }
-    return OS_OK;
+    
+cleanup:
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    free(wpath);
+    return rc;
 }
 
 /* Resolves a wide path to an absolute, drive-qualified path. Returns an
  * allocated string in *out_abs. */
 static int win_abs_path_w(const wchar_t* wpath, wchar_t** out_abs) {
     DWORD need, copied;
-    DWORD saved_err;
     wchar_t* abs;
+    int rc = OS_OK;
 
     *out_abs = NULL;
 
-    need = GetFullPathNameW(wpath, 0, NULL, NULL);
+    need = GetFullPathNameW(wpath, 0, NULL, NULL); // getting the full path
     if (need == 0) {
-        saved_err = GetLastError();
-        return win32_err_to_os(saved_err);
+        return win32_err_to_os(GetLastError());
     }
 
     abs = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
-    if (abs == NULL) return OS_NOMEM;
+    if (abs == NULL) 
+        return OS_NOMEM;
 
     copied = GetFullPathNameW(wpath, need, abs, NULL);
     if (copied == 0) {
-        saved_err = GetLastError();
-        free(abs);
-        return win32_err_to_os(saved_err);
+        //saved_err = GetLastError();
+        //free(abs);
+        rc = win32_err_to_os(GetLastError());
+        goto cleanup;
     }
     if (copied >= need) {
-        free(abs);
-        return OS_INVAL;
+        //free(abs);
+        rc = OS_INVAL;
+        goto cleanup;
     }
     *out_abs = abs;
-    return OS_OK;
+    abs = NULL;
+
+cleanup:
+    free(abs);
+    return rc;
 }
 
 /* Extracts the parent directory of an absolute wide path into an allocated
@@ -837,10 +869,13 @@ static int win_parent_dir_w(const wchar_t* wabs, wchar_t** out_parent) {
     }
 
     parent = (wchar_t*)malloc((parent_len + 1) * sizeof(wchar_t));
-    if (parent == NULL) return OS_NOMEM;
+    if (parent == NULL) 
+        return OS_NOMEM;
+
     memcpy(parent, wabs, parent_len * sizeof(wchar_t));
     parent[parent_len] = L'\0';
     *out_parent = parent;
+
     return OS_OK;
 }
 
@@ -872,7 +907,7 @@ static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
 
     // reject root paths as they don't have parents
     BOOL is_root = (len == 1 && (wabs[0] == L'\\' || wabs[0] == L'/')) ||
-        (len == 3 && wabs[1] == L':' &&
+                    (len == 3 && wabs[1] == L':' &&
                      (wabs[2] == L'\\' || wabs[2] == L'/'));
 
     if (is_root) {
