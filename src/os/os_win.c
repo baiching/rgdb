@@ -124,22 +124,18 @@ static wchar_t* utf8_to_wide(const char* utf8, int* out_len) {
     return wide;
 }
 
-/* ========================================================================== */
-/*                            Windows VFS ("win32")                           */
-/* ========================================================================== */
-
 /*
- * Concrete file struct. The caller of vfs->open preallocates a buffer of at
+ * file struct. The caller of vfs->open preallocates a buffer of at
  * least rgdb_os_win_vfs.os_file_size (== sizeof(win_file)) bytes; close()
  * releases OS resources but never frees that buffer.
  *
  * Locking follows the SQLite-style byte-range protocol over LockFileEx, so
  * independent handles (in this process or any other) coordinate:
  *
- *   PENDING byte    blocks new SHARED acquisitions while an EXCLUSIVE upgrade
+ *   PENDING byte:    blocks new SHARED acquisitions while an EXCLUSIVE upgrade
  *                   is waiting; guarantees the upgrade cannot starve.
- *   RESERVED byte   announces intent to write (one writer may hold it).
- *   SHARED region   many readers may hold this range simultaneously.
+ *   RESERVED byte:   announces intent to write (one writer may hold it).
+ *   SHARED region:   many readers may hold this range simultaneously.
  *
  * Lock bytes live far past the end of any real file, so no data is disturbed.
  */
@@ -155,8 +151,7 @@ typedef struct win_file {
 /* Maximum time (ms) to wait out contention on the shared region. */
 #define WIN_LOCK_TIMEOUT_MS 1000
 
-/* Maps Win32 error codes (captured immediately after a failed call) to the
- * OS_* code family. Unmapped errors become OS_ERROR; 0 maps to OS_OK. */
+/* Maps Win32 error codes (captured immediately after a failed call) */
 static int win32_err_to_os(DWORD err) {
     switch (err) {
         case 0:                       return OS_OK;
@@ -246,8 +241,7 @@ static int64_t win_filetime_to_unix_ms(const FILETIME* ft) {
  * NOTE: is_readonly uses the
  * FILE_ATTRIBUTE_READONLY bit; NTFS ACLs are not consulted (checking them
  * would require the security APIs, outside this module's scope). */
-static void win_bh_to_file_info(const BY_HANDLE_FILE_INFORMATION* bh,
-                                os_file_info* out_info) {
+static void win_bh_to_file_info(const BY_HANDLE_FILE_INFORMATION* bh, os_file_info* out_info) {
 
     int is_dir = (bh->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0; // checking if its a file attribute directory
 
@@ -277,10 +271,14 @@ static void ov_setup(OVERLAPPED* ov, int64_t off) {
 }
 
 /* Locks [off, off+len). exclusive=0 -> shared lock, else exclusive.
+* 
+* Notes:
  * Fails immediately (LOCKFILE_FAIL_IMMEDIATELY); on lock-violation it retries
  * with Sleep(1) until wait_ms milliseconds have elapsed. Returns OS_OK on
- * success, or an OS_* code on failure (OS_BUSY for contention, mapped error
- * otherwise). Note: the 64-bit length is split into Win32's low/high DWORD
+ * success or an OS_* code on failure (OS_BUSY for contention, mapped error
+ * otherwise). 
+ * 
+ * Note2: the 64-bit length is split into Win32's low/high DWORD
  * arguments. */
 static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, int wait_ms) {
     OVERLAPPED ov;
@@ -293,7 +291,7 @@ static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, in
     assert(wait_ms >= 0);
     ov_setup(&ov, off);
 
-    for (;;) {
+    while (1) {
         if (LockFileEx(h, flags, 0,
                        (DWORD)((uint64_t)len & 0xFFFFFFFF),
                        (DWORD)((uint64_t)len >> 32), &ov)) {
@@ -302,8 +300,7 @@ static int win_lock_region(HANDLE h, int64_t off, int64_t len, int exclusive, in
         DWORD err = GetLastError();
         if (err == ERROR_LOCK_VIOLATION) {
             /* Contention: wait and retry until the deadline. */
-            if (wait_ms <= 0 ||
-                (GetTickCount64() - start_ms) >= (ULONGLONG)wait_ms) {
+            if (wait_ms <= 0 || (GetTickCount64() - start_ms) >= (ULONGLONG)wait_ms) {
                 return OS_BUSY;
             }
             Sleep(1);
@@ -333,13 +330,11 @@ static int win_unlock_region(HANDLE h, int64_t off, int64_t len) {
     return win32_err_to_os(err);
 }
 
-/* ---------------------------------------------------------------- io methods */
+/* io methods */
 
 static int win_file_unlock(os_file* file, int lock_type);
 
-/* Closes the native handle and releases all held locks. Idempotent: closing
- * an already-closed file returns OS_OK. The caller-owned os_file buffer is
- * reset to the closed state but not freed. */
+/* Closes the native handle and releases all held locks. */
 static int win_file_close(os_file* file) {
     win_file* p = (win_file*)file;
     int rc;
@@ -349,8 +344,7 @@ static int win_file_close(os_file* file) {
         return OS_OK;   /* Already closed. */
     }
 
-    /* Drop any held locks. CloseHandle also releases all locks, so failure
-     * here is non-fatal for the close itself. */
+    /* Drop any held locks.  */
     win_file_unlock(file, OS_LOCK_NONE);
 
     rc = CloseHandle(p->h) ? OS_OK : win32_err_to_os(GetLastError());
@@ -400,10 +394,14 @@ static int win_file_write(os_file* file, const void* buf, int amount, int64_t of
         OVERLAPPED ov;
         DWORD put = 0;
         ov_setup(&ov, offset + written);
+
         if (!WriteFile(p->h, z + written, (DWORD)(amount - written), &put, &ov)) {
             return win32_err_to_os(GetLastError());
         }
-        if (put == 0) return OS_IOERR;   /* Progress stopped: avoid a spin. */
+
+        if (put == 0) 
+            return OS_IOERR;   /* Progress stopped: avoid a spin. */
+
         written += (int)put;
     }
     return written;
@@ -420,8 +418,8 @@ static int win_file_truncate(os_file* file, int64_t size) {
     if (!p->writable) return OS_READONLY;
 
     eof.EndOfFile.QuadPart = size;
-    if (!SetFileInformationByHandle(p->h, FileEndOfFileInfo,
-                                     &eof, sizeof(eof))) {
+
+    if (!SetFileInformationByHandle(p->h, FileEndOfFileInfo, &eof, sizeof(eof))) {
         return win32_err_to_os(GetLastError());
     }
     return OS_OK;
@@ -438,27 +436,31 @@ static int win_file_preallocate(os_file* file, int64_t size) {
     if (p->h == NULL) return OS_ERROR;
     if (size < 0) return OS_INVAL;
     if (!p->writable) return OS_READONLY;
+
     if (!GetFileSizeEx(p->h, &current)) {
         return win32_err_to_os(GetLastError());
     }
+
     if (size <= current.QuadPart) return OS_OK;
+
     alloc.AllocationSize.QuadPart = size;
-    if (!SetFileInformationByHandle(p->h, FileAllocationInfo,
-                                     &alloc, sizeof(alloc))) {
+
+    if (!SetFileInformationByHandle(p->h, FileAllocationInfo, &alloc, sizeof(alloc))) {
         return win32_err_to_os(GetLastError());
     }
+
     return OS_OK;
 }
 
-/* Sync flag contract lives in os.h. OS_SYNC_DATAONLY is not distinguishable
- * on Windows: FlushFileBuffers flushes data and metadata together, so
- * DATAONLY is upgraded to a full sync. Unknown flag bits are OS_INVAL. */
+/* Sync flag contract lives in os.h.  */
 static int win_file_sync(os_file* file, int flags) {
     win_file* p = (win_file*)file;
+
     if (p == NULL) return OS_INVAL;
     if (p->h == NULL) return OS_ERROR;
     if (flags & ~(OS_SYNC_DATAONLY | OS_SYNC_FULL)) return OS_INVAL;
     if (!p->writable) return OS_READONLY;
+
     if (!FlushFileBuffers(p->h)) {
         return win32_err_to_os(GetLastError());
     }
@@ -469,12 +471,15 @@ static int win_file_sync(os_file* file, int flags) {
 static int win_file_file_size(os_file* file, int64_t* out_size) {
     win_file* p = (win_file*)file;
     LARGE_INTEGER li;
+
     if (p == NULL) return OS_INVAL;
     if (p->h == NULL) return OS_ERROR;
     if (out_size == NULL) return OS_INVAL;
+
     if (!GetFileSizeEx(p->h, &li)) {
         return win32_err_to_os(GetLastError());
     }
+
     *out_size = li.QuadPart;
     return OS_OK;
 }
@@ -483,9 +488,16 @@ static int win_file_file_size(os_file* file, int64_t* out_size) {
 static int win_file_file_info(os_file* file, os_file_info* out_info) {
     win_file* p = (win_file*)file;
     BY_HANDLE_FILE_INFORMATION bh;
-    if (p == NULL) return OS_INVAL;
-    if (p->h == NULL) return OS_ERROR;
-    if (out_info == NULL) return OS_INVAL;
+
+    if (p == NULL) 
+        return OS_INVAL;
+
+    if (p->h == NULL) 
+        return OS_ERROR;
+
+    if (out_info == NULL) 
+        return OS_INVAL;
+
     if (!GetFileInformationByHandle(p->h, &bh)) {
         return win32_err_to_os(GetLastError());
     }
@@ -517,7 +529,10 @@ static int win_file_lock(os_file* file, int lock_type) {
     if (p == NULL) return OS_INVAL;
     if (p->h == NULL) return OS_ERROR;
     assert(p->lock_type >= OS_LOCK_NONE && p->lock_type <= OS_LOCK_EXCLUSIVE);
-    if (lock_type <= OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) return OS_INVAL;
+
+    if (lock_type <= OS_LOCK_NONE || lock_type > OS_LOCK_EXCLUSIVE) 
+        return OS_INVAL;
+
     if (p->lock_type >= lock_type) {
         return OS_OK;        /* Already held. */
     }
@@ -594,10 +609,12 @@ static int win_file_lock(os_file* file, int lock_type) {
                 assert(p->lock_type == OS_LOCK_PENDING);
                 return rc;
             }
+
             p->lock_type = OS_LOCK_EXCLUSIVE;
             return OS_OK;
         }
     }
+
     return OS_ERROR;   /* Unreachable. */
 }
 
