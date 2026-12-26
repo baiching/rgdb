@@ -844,57 +844,72 @@ static int win_parent_dir_w(const wchar_t* wabs, wchar_t** out_parent) {
     return OS_OK;
 }
 
-/* Derives and canonicalizes the parent directory of wpath. 
- * Trailing separators are ignored; a root path has no parent -> OS_INVAL.
- * The parent must exist and be a directory (OS_NOTFOUND/OS_NOTDIR otherwise). 
- * Symlinks and junctions in the parent are followed via GetFinalPathNameByHandleW. */
+/* Derives and canonicalizes the parent directory of wpath. */
 static int win_resolve_parent_w(const wchar_t* wpath, wchar_t** out_parent) {
     wchar_t* wabs = NULL;
     wchar_t* wparent = NULL;
     wchar_t* wcanon = NULL;
     size_t len;
     DWORD attrs, saved_err;
-    int rc;
+    int rc = OS_OK;
 
     *out_parent = NULL;
+
+    // convert to absolute path
     rc = win_abs_path_w(wpath, &wabs);
     if (rc != OS_OK) return rc;
 
+    // triming the slashes
     len = wcslen(wabs);
     while (len > 1 && (wabs[len - 1] == L'\\' || wabs[len - 1] == L'/')) {
-        if (len == 3 && wabs[1] == L':') break;   /* Preserve "C:\". */
+
+        if (len == 3 && wabs[1] == L':') 
+            break;   /* Preserve "C:\". */
+
         wabs[--len] = L'\0';
+
     }
-    if ((len == 1 && (wabs[0] == L'\\' || wabs[0] == L'/')) ||
+
+    // reject root paths as they don't have parents
+    BOOL is_root = (len == 1 && (wabs[0] == L'\\' || wabs[0] == L'/')) ||
         (len == 3 && wabs[1] == L':' &&
-         (wabs[2] == L'\\' || wabs[2] == L'/'))) {
-        free(wabs);
-        return OS_INVAL;   /* Root has no parent. */
+                     (wabs[2] == L'\\' || wabs[2] == L'/'));
+
+    if (is_root) {
+        rc = OS_INVAL;   /* Root has no parent. */
+        goto cleanup;
     }
 
-    rc = win_parent_dir_w(wabs, &wparent);
-    free(wabs);
-    if (rc != OS_OK) return rc;
+    rc = win_parent_dir_w(wabs, &wparent); // extracts parent path
+    if (rc != OS_OK) 
+        goto cleanup;
 
-    rc = win_canonical_path_w(wparent, &wcanon);
-    free(wparent);
-    if (rc != OS_OK) return rc;
+    rc = win_canonical_path_w(wparent, &wcanon); // now canonize the path
+    if (rc != OS_OK) 
+        goto cleanup;
 
+    // verify the parents existence
     attrs = GetFileAttributesW(wcanon);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         saved_err = GetLastError();
         rc = win_path_err_to_os(wcanon, saved_err);
-        free(wcanon);
-        return rc;
+        goto cleanup;
     }
 
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-        free(wcanon);
-        return OS_NOTDIR;
+        rc = OS_NOTDIR;
+        goto cleanup;
     }
 
     *out_parent = wcanon;
-    return OS_OK;
+    wcanon = NULL;
+
+cleanup:
+    free(wcanon);
+    free(wparent);
+    free(wabs);
+
+    return rc;
 }
 
 /* Opens directory wdir with FILE_FLAG_BACKUP_SEMANTICS and flushes it.
