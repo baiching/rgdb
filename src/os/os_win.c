@@ -638,22 +638,21 @@ static int win_file_unlock(os_file* file, int lock_type) {
         return OS_INVAL;
     }
 
-    // already unlocked
-    if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) {
-        return OS_OK;
-    }
-
     // fully unlock to OS_LOCK_NONE
     if (lock_type == OS_LOCK_NONE) {
         rc = win_unlock_all_locks(p);
 
-        if (rc != OS_OK) 
+        if (rc != OS_OK)
             return rc;
 
         p->lock_type = OS_LOCK_NONE;
         return OS_OK;
     }
 
+    // already unlocked
+    if (p->lock_type == OS_LOCK_NONE || p->lock_type <= lock_type) {
+        return OS_OK;
+    }
 
     /* EXCLUSIVE to PENDING */
     if (p->lock_type == OS_LOCK_EXCLUSIVE) {
@@ -817,6 +816,7 @@ static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, 
             goto cleanup;
         }
     }
+    //rc = win32_err_to_os(GetLastError());
 
     // populate
     p = (win_file*)out_file;
