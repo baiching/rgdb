@@ -202,6 +202,237 @@ static void test_two_handles(const os_vfs* vfs, const char* path) {
     os_free_file(a);
     os_free_file(b);
 }
+
+static void check_all_locks_released(os_file* probe) {
+    CHECK_ERR(probe->methods->lock(probe, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(probe->methods->lock(probe, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(probe->methods->lock(probe, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(probe->methods->lock(probe, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(probe->methods->unlock(probe, OS_LOCK_NONE), OS_OK);
+}
+
+static void test_lock_adversarial(const os_vfs* vfs, const char* suffix) {
+    char path[256];
+    os_file* a = os_alloc_file(vfs);
+    os_file* b = os_alloc_file(vfs);
+    os_file* c = os_alloc_file(vfs);
+    int flags;
+    int64_t size = -1;
+
+    snprintf(path, sizeof(path), "test_vfs_%s_adv.lock", suffix);
+    CHECK(a != NULL);
+    CHECK(b != NULL);
+    CHECK(c != NULL);
+    CHECK_ERR(vfs->open(vfs, path, a, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(vfs->open(vfs, path, b, OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(vfs->open(vfs, path, c, OS_OPEN_READWRITE, &flags), OS_OK);
+
+    /* unlock(NONE) from every held level must release every OS range. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    /* Walk EXCLUSIVE -> PENDING -> RESERVED -> SHARED with an observer. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_PENDING), OS_OK);   /* no-op keeps PENDING */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_RESERVED), OS_OK);  /* PENDING -> RESERVED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_BUSY);  /* a still holds RESERVED */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_RESERVED), OS_OK);  /* no-op keeps RESERVED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);    /* RESERVED -> SHARED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY); /* a's SHARED blocks */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);    /* no-op keeps SHARED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_OK);   /* b stayed PENDING */
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Failed EXCLUSIVE upgrade keeps PENDING/RESERVED/SHARED intact. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_BUSY);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_SHARED), OS_BUSY);    /* PENDING preserved */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_RESERVED), OS_OK);  /* PENDING -> RESERVED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_BUSY);  /* b kept SHARED; a reserved */
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_SHARED), OS_OK);      /* pending byte released */
+    CHECK_ERR(c->methods->unlock(c, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);     /* re-upgrade after downgrade */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_BUSY);
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    /* Direct EXCLUSIVE -> RESERVED downgrade must release PENDING too. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_BUSY);  /* a still reserved */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_OK);    /* b kept SHARED */
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Direct EXCLUSIVE -> SHARED downgrade releases PENDING and RESERVED. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY); /* a kept SHARED */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_OK);   /* b stayed PENDING */
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Releasing a's locks must not release b's independent SHARED lock. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_EXCLUSIVE), OS_BUSY); /* b still SHARED */
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_EXCLUSIVE), OS_OK);   /* c stayed PENDING */
+    CHECK_ERR(c->methods->unlock(c, OS_LOCK_NONE), OS_OK);
+
+    /* Closing a locked handle drops all locks; reopening resets state. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->close(a), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_ERROR);
+    check_all_locks_released(b);
+    CHECK_ERR(vfs->open(vfs, path, a, OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(c->methods->lock(c, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(c->methods->close(c), OS_OK);                     /* only c's SHARED drops */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_BUSY); /* b still SHARED */
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    /* Invalid levels on a held handle must not disturb held locks. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_NONE), OS_INVAL);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_EXCLUSIVE + 1), OS_INVAL);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE - 1), OS_INVAL);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_EXCLUSIVE + 1), OS_INVAL);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY); /* a's SHARED survives */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Duplicate lock acquisition is idempotent, not reference-counted. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_SHARED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_RESERVED), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_PENDING), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_SHARED), OS_OK);    /* keeps SHARED */
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_BUSY);
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    CHECK_ERR(b->methods->lock(b, OS_LOCK_EXCLUSIVE), OS_OK);
+    CHECK_ERR(b->methods->unlock(b, OS_LOCK_NONE), OS_OK);
+
+    /* Lock ranges past EOF must not grow the file. */
+    CHECK_ERR(a->methods->file_size(a, &size), OS_OK);
+    CHECK(size == 0);
+
+    CHECK_ERR(a->methods->close(a), OS_OK);
+    CHECK_ERR(b->methods->close(b), OS_OK);
+    CHECK_ERR(c->methods->close(c), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, path, 0), OS_OK);
+    os_free_file(a);
+    os_free_file(b);
+    os_free_file(c);
+}
+
+/* White-box mirror of the private win_file layout in os_win.c. Used only to
+ * simulate the post-failure invariant where the recorded state was reset to
+ * NONE while an OS range lock is still held (a leaked lock). */
+typedef struct test_win_file_view {
+    os_file base;
+    HANDLE h;
+    int lock_type;
+    int writable;
+} test_win_file_view;
+
+static void test_lock_leaked_state_recovery(const os_vfs* vfs, const char* suffix) {
+    char path[256];
+    os_file* a = os_alloc_file(vfs);
+    os_file* b = os_alloc_file(vfs);
+    test_win_file_view* view;
+    int flags;
+
+    snprintf(path, sizeof(path), "test_vfs_%s_leak.lock", suffix);
+    CHECK(a != NULL);
+    CHECK(b != NULL);
+    CHECK(vfs->os_file_size == sizeof(test_win_file_view));
+    CHECK_ERR(vfs->open(vfs, path, a, OS_OPEN_CREATE | OS_OPEN_READWRITE, &flags), OS_OK);
+    CHECK_ERR(vfs->open(vfs, path, b, OS_OPEN_READWRITE, &flags), OS_OK);
+
+    /* Hold a real OS SHARED lock, then simulate lost bookkeeping. */
+    CHECK_ERR(a->methods->lock(a, OS_LOCK_SHARED), OS_OK);
+    view = (test_win_file_view*)a;
+    view->lock_type = OS_LOCK_NONE;
+
+    /* unlock(NONE) must release every OS range regardless of recorded state. */
+    CHECK_ERR(a->methods->unlock(a, OS_LOCK_NONE), OS_OK);
+    check_all_locks_released(b);
+
+    CHECK_ERR(a->methods->close(a), OS_OK);
+    CHECK_ERR(b->methods->close(b), OS_OK);
+    CHECK_ERR(vfs->remove(vfs, path, 0), OS_OK);
+    os_free_file(a);
+    os_free_file(b);
+}
 #else
 /* POSIX fcntl locks belong to the PROCESS, so handles within one process
  * never contend (documented in src/os/os_posix.c). The interesting case is
@@ -873,6 +1104,8 @@ int main(void) {
     test_lock_state_single(vfs, path);
 #ifdef _WIN32
     test_two_handles(vfs, path);
+    test_lock_adversarial(vfs, suffix);
+    test_lock_leaked_state_recovery(vfs, suffix);
 #else
     test_posix_cross_process(vfs, path);
 #endif

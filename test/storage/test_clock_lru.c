@@ -70,6 +70,7 @@ static const os_io_methods mock_io_methods = {
     NULL,
     NULL,
     NULL,
+    NULL,
     NULL
 };
 

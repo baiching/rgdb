@@ -451,7 +451,7 @@ static int wrap_unlock(os_file* f, int lock_type) {
 
 static const os_io_methods wrap_io_methods = {
     wrap_close, wrap_read, wrap_write, wrap_truncate, wrap_sync,
-    wrap_file_size, wrap_file_info, wrap_lock, wrap_unlock
+    wrap_file_size, wrap_file_info, wrap_lock, wrap_unlock, NULL
 };
 
 static int wrap_open(const os_vfs* vfs, const char* path, os_file* out_file,
