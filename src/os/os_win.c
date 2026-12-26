@@ -1241,12 +1241,18 @@ static int win_vfs_rmdir(const os_vfs* vfs, const char* path) {
     DWORD saved_err;
     int rc;
     (void)vfs;
-    if (path == NULL) return OS_INVAL;
+    if (path == NULL) {
+        return OS_INVAL;
+    }
 
     wpath = utf8_to_wide(path, NULL);
-    if (wpath == NULL) return win32_err_to_os(GetLastError());
+    if (wpath == NULL) {
+        return win32_err_to_os(GetLastError());
+    }
+
     if (!win_remove_dir_w(wpath, &saved_err)) {
         rc = win_path_err_to_os(wpath, saved_err);
+        LOG("removing the folder failed. Error code: %d", rc);
         free(wpath);
         return rc;
     }
