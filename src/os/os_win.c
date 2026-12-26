@@ -1039,28 +1039,52 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
     int rc;
 
     (void)vfs;
-    if (old_path == NULL || new_path == NULL || old_path[0] == '\0' ||
-        new_path[0] == '\0') {
+    if (old_path == NULL    || 
+        new_path == NULL    || 
+        old_path[0] == '\0' ||
+        new_path[0] == '\0'
+        ) {
+
         return OS_INVAL;
+
+    }
+
+    // rejecting unsupported flags
+    if (flags & ~(OS_RENAME_REPLACE | OS_RENAME_SYNC_DIR)) {
+
+        return OS_INVAL;
+
     }
     if (flags & ~(OS_RENAME_REPLACE | OS_RENAME_SYNC_DIR)) return OS_INVAL;
 
     wold = utf8_to_wide(old_path, NULL);
-    if (wold == NULL) return win32_err_to_os(GetLastError());
+    if (wold == NULL) {
+
+        return win32_err_to_os(GetLastError());
+
+    }
+
     wnew = utf8_to_wide(new_path, NULL);
     if (wnew == NULL) {
+
         rc = win32_err_to_os(GetLastError());
         free(wold);
+
         return rc;
     }
 
+    // flags state to OS_RENAME_SYNC_DIR
     if (flags & OS_RENAME_SYNC_DIR) {
         rc = win_resolve_parent_w(wold, &wold_dir);
         if (rc != OS_OK) {
+
             free(wold);
             free(wnew);
+
             return rc;
         }
+
+        // resolve for new name
         rc = win_resolve_parent_w(wnew, &wnew_dir);
         if (rc != OS_OK) {
             free(wold_dir);
@@ -1070,15 +1094,26 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
         }
     }
 
-    if (flags & OS_RENAME_REPLACE) move_flags |= MOVEFILE_REPLACE_EXISTING;
+    // if replace permission is allowed add it to local flag
+    if (flags & OS_RENAME_REPLACE) {
+        move_flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+
     if (!MoveFileExW(wold, wnew, move_flags)) {
         DWORD err = GetLastError();
         if ((err == ERROR_PATH_NOT_FOUND || err == ERROR_DIRECTORY) &&
-            (win_path_hits_nondir(wold) || win_path_hits_nondir(wnew))) {
+            (win_path_hits_nondir(wold) || win_path_hits_nondir(wnew))
+            ) {
+
+            LOG("Path not found.");
             rc = OS_NOTDIR;
-        } else {
+
+        } 
+
+        else {
             rc = win32_err_to_os(err);
         }
+
         free(wold_dir);
         free(wnew_dir);
         free(wold);
@@ -1086,15 +1121,22 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
         return rc;
     }
 
+    // we sync the change 
     if (flags & OS_RENAME_SYNC_DIR) {
+
         rc = win_sync_dir_wide(wold_dir);
+
         if (rc == OS_OK && wcscmp(wold_dir, wnew_dir) != 0) {
+
             rc = win_sync_dir_wide(wnew_dir);
+
         }
+
         free(wold_dir);
         free(wnew_dir);
         free(wold);
         free(wnew);
+
         return rc;
     }
 
