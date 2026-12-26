@@ -912,13 +912,14 @@ cleanup:
     return rc;
 }
 
-/* Opens directory wdir with FILE_FLAG_BACKUP_SEMANTICS and flushes it.
- * Reports open, non-directory and flush failures rather than claiming
- * durability. */
+/* Syncs the given directory
+* 
+* Note: 
+* Opens directory wdir with FILE_FLAG_BACKUP_SEMANTICS and flushes it. */
 static int win_sync_dir_wide(const wchar_t* wdir) {
     HANDLE hdir;
     BY_HANDLE_FILE_INFORMATION info;
-    DWORD saved_err;
+    int rc = OS_OK;
 
     // opens a handle to wdir with write access
     hdir = CreateFileW(wdir, GENERIC_WRITE,
@@ -927,30 +928,32 @@ static int win_sync_dir_wide(const wchar_t* wdir) {
                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
 
     if (hdir == INVALID_HANDLE_VALUE) {
-        saved_err = GetLastError();
-        return win_path_err_to_os(wdir, saved_err);
+
+        return win_path_err_to_os(wdir, GetLastError());
+
     }
 
+    /* Verify the opened handle is actually a directory, not a regular file */
     if (!GetFileInformationByHandle(hdir, &info)) {
-        saved_err = GetLastError();
-        CloseHandle(hdir);
-        return win32_err_to_os(saved_err);
+        rc =  win32_err_to_os(GetLastError());
+
+        goto cleanup;
     }
 
-    // if FILE_ATTRIBUTE_DIRECTORY is missing, returns error
+    // if FILE_ATTRIBUTE_DIRECTORY is missing, cleanup
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        CloseHandle(hdir);
-        return OS_NOTDIR;
+        rc = OS_NOTDIR;
+        goto cleanup;
     }
 
-    if (!FlushFileBuffers(hdir)) { //if flush was a failure clean and return error
-        saved_err = GetLastError();
-        CloseHandle(hdir);
-        return win32_err_to_os(saved_err);
+    if (!FlushFileBuffers(hdir)) { //if flush was a failure clean and cleanup
+        rc = win32_err_to_os(GetLastError());
+        goto cleanup;
     }
 
+cleanup:
     CloseHandle(hdir);
-    return OS_OK;
+    return rc;
 }
 
 /* Removes a directory. */
