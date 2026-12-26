@@ -23,6 +23,7 @@
 #pragma comment(lib, "bcrypt.lib")
 
 #define S_ISDIR(m) (((m) & FILE_ATTRIBUTE_DIRECTORY) != 0)
+#define GET_NAME(x) #x
 
 
 /* Allocates a NUL-terminated UTF-8 copy of wide. */
@@ -1234,7 +1235,7 @@ static int win_vfs_mkdir(const os_vfs* vfs, const char* path) {
 
 /* Removes an empty directory. Non-empty or missing paths return mapped OS_*;
  * read-only directories have FILE_ATTRIBUTE_READONLY cleared and retried
- * (matching POSIX parent-permission semantics). */
+ */
 static int win_vfs_rmdir(const os_vfs* vfs, const char* path) {
     wchar_t* wpath;
     DWORD saved_err;
