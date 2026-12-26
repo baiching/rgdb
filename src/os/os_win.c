@@ -500,9 +500,11 @@ static int win_file_file_info(os_file* file, os_file_info* out_info) {
  * OS_OK only if every release succeeded. */
 static int win_unlock_all_locks(win_file* p) {
     int rc_pending, rc_reserved, rc_shared;
+
+    rc_shared = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
     rc_pending = win_unlock_region(p->h, OS_LOCK_PENDING_BYTE, 1);
     rc_reserved = win_unlock_region(p->h, OS_LOCK_RESERVED_BYTE, 1);
-    rc_shared = win_unlock_region(p->h, OS_LOCK_SHARED_FIRST, OS_LOCK_SHARED_SIZE);
+
     if (rc_pending != OS_OK) return rc_pending;
     if (rc_reserved != OS_OK) return rc_reserved;
     return rc_shared;
@@ -689,16 +691,18 @@ static const os_io_methods win_io_methods = {
  * Safe to call on a buffer before open so failed opens leave close() valid. */
 void os_win_init_file(os_file* file) {
     win_file* p;
-    if (file == NULL) return;
+    if (file == NULL) 
+        return;
+
     p = (win_file*)file;
     memset(p, 0, sizeof(*p));
+
     p->base.methods = &win_io_methods;
     p->h = NULL;
     p->lock_type = OS_LOCK_NONE;
 }
 
-/* Opens or creates path and initialises out_file (caller provides a buffer of
- * at least vfs->os_file_size bytes).  */
+/* Opens or creates path and initialises out_file (caller provides a buffer of at least vfs->os_file_size bytes).  */
 static int win_vfs_open(const os_vfs* vfs, const char* path, os_file* out_file, int flags, int* out_flags) {
     win_file* p;
     wchar_t* wpath;
