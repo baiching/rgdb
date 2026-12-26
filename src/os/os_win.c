@@ -1102,24 +1102,22 @@ static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
     return OS_OK;
 }
 
-/* OS_ACCESS_EXISTS -> *out_res 1 if the path exists. READ / READWRITE are
- * answered with a probe CreateFileW for the corresponding access rights
- * (attributes alone cannot reflect ACLs). FILE_FLAG_BACKUP_SEMANTICS lets the
- * probe open directories too, so directory READWRITE reflects directory
- * write access consistently with POSIX. */
+/* It checks if the given path exists and whether you have read or read/write permission to it, 
+ * putting 1 (yes) or 0 (no) into *out_res */
 static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* out_res) {
     wchar_t* wpath;
     DWORD attrs;
     (void)vfs;
 
-    if (path == NULL || out_res == NULL) return OS_INVAL;
-    switch (flags) {
-        case OS_ACCESS_EXISTS:
-        case OS_ACCESS_READ:
-        case OS_ACCESS_READWRITE:
-            break;
-        default:
+    if (path == NULL || out_res == NULL) {
             return OS_INVAL;
+    }
+
+    // checking the flag
+    if (flags != OS_ACCESS_EXISTS &&
+        flags != OS_ACCESS_READ &&
+        flags != OS_ACCESS_READWRITE) {
+        return OS_INVAL;
     }
 
     *out_res = 0;
@@ -1128,11 +1126,14 @@ static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* o
 
     attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
+
         DWORD err = GetLastError();
         free(wpath);
+
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
             return OS_OK;   /* Plainly absent. */
         }
+
         return win32_err_to_os(err);
     }
 
@@ -1142,22 +1143,30 @@ static int win_vfs_access(const os_vfs* vfs, const char* path, int flags, int* o
         return OS_OK;
     }
 
-    /* Probe with a real open: READ succeeds on any readable object
-     * (FILE_FLAG_BACKUP_SEMANTICS lets directories open), READWRITE is the
-     * only faithful check for files. */
-    {
-        DWORD want = (flags == OS_ACCESS_READ) ? GENERIC_READ
-                                               : (GENERIC_READ | GENERIC_WRITE);
+    /* if it has only read permission */
+    DWORD want;
+    if (flags == OS_ACCESS_READ) {
+        want = GENERIC_READ;
+    }
+    else {
+        want = (GENERIC_READ | GENERIC_WRITE);
+    }
+
+    // creating handle with either read or read+write permission
         HANDLE h = CreateFileW(wpath, want,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS, NULL);
         free(wpath);
+
+    // if handle is valid closes the handle and sets out_res to 1
         if (h != INVALID_HANDLE_VALUE) {
             CloseHandle(h);
             *out_res = 1;
             return OS_OK;
         }
+
+    // if handle is invalid, this is error handle block
         DWORD err = GetLastError();
         /* ACCESS_DENIED or SHARING_VIOLATION mean "no access"; other errors
          * are real failures. */
