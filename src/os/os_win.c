@@ -975,13 +975,12 @@ static BOOL win_remove_dir_w(const wchar_t* wpath, DWORD* out_err) {
 }
 
 /* Removes a file. If sync_dir=1, also flushes the parent directory to ensure
- * the removal is durable. Read-only files are removed by clearing the
- * READONLY attribute (matching POSIX parent-permission semantics). */
-static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
+ * the removal is durable.  */
+static int win_vfs_remove_file(const os_vfs* vfs, const char* path, int sync_dir) {
     wchar_t* wpath = NULL;
     wchar_t* wparent = NULL;
     DWORD saved_err;
-    int rc;
+    int rc = OS_OK;
 
     (void)vfs;
     if (path == NULL) return OS_INVAL;
@@ -990,20 +989,44 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
     if (wpath == NULL) return win32_err_to_os(GetLastError());
 
     if (sync_dir) {
+
         rc = win_resolve_parent_w(wpath, &wparent);
+
         if (rc != OS_OK) {
             free(wpath);
             return rc;
         }
     }
 
-    if (!win_delete_file_w(wpath, &saved_err)) {
-        rc = win_path_err_to_os(wpath, saved_err);
+    // trying delete directly
+    if (DeleteFileW(wpath)) {
+        goto Sync;
+    }
+
+    saved_err = GetLastError();
+    // if aceess denied
         if (saved_err == ERROR_ACCESS_DENIED) {
+
             DWORD attrs = GetFileAttributesW(wpath);
-            if (attrs != INVALID_FILE_ATTRIBUTES &&
-                (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
                 rc = OS_ISDIR;
+                goto cleanup;
+            }
+
+            if (attrs & FILE_ATTRIBUTE_READONLY) {
+                if (SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY)) {
+
+                    if (DeleteFileW(wpath)) {
+                        goto Sync;
+                    }
+
+                    saved_err = GetLastError();
+                    (void)SetFileAttributesW(wpath, attrs);
+                }
+
             }
         }
         free(wparent);
@@ -1011,8 +1034,15 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
         return rc;
     }
 
+    rc = win_path_err_to_os(wpath, saved_err);
+    goto cleanup;
+
+    Sync:
     if (sync_dir) {
         rc = win_sync_dir_wide(wparent);
+    }
+
+cleanup:
         free(wparent);
         if (rc != OS_OK) {
             free(wpath);
@@ -1024,11 +1054,7 @@ static int win_vfs_remove(const os_vfs* vfs, const char* path, int sync_dir) {
     return OS_OK;
 }
 
-/* Atomic rename (os.h flags). MoveFileExW with MOVEFILE_WRITE_THROUGH;
- * MOVEFILE_REPLACE_EXISTING is added only for OS_RENAME_REPLACE, so no-replace
- * collisions fail atomically with ERROR_ALREADY_EXISTS -> OS_EXISTS. Parent
- * directories are resolved before the move and flushed after success when
- * OS_RENAME_SYNC_DIR is set. */
+/* Atomic rename (os.h flags). */
 static int win_vfs_rename(const os_vfs* vfs, const char* old_path,
                           const char* new_path, int flags) {
     wchar_t* wold = NULL;
