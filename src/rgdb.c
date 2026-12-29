@@ -31,17 +31,13 @@ static const char* const kParserTests[] = {
 
 #define K_PARSER_TEST_COUNT (sizeof(kParserTests) / sizeof(kParserTests[0]))
 
-/*
- * Round-trips every query through the protobuf parser, reporting the parse
- * tree length. The original only parsed a single hard-coded statement.
- */
 static int run_parser_tests(void)
 {
 	size_t i;
 	int failures = 0;
 
 	for (i = 0; i < K_PARSER_TEST_COUNT; ++i) {
-		PgQueryProtobufParseResult result = pg_query_parse_protobuf(kParserTests[i]);
+		PgQueryParseResult result = pg_query_parse(kParserTests[i]);
 
 		if (result.error != NULL) {
 			fprintf(stderr, "Parser Error: %s (cursor %d)\n",
@@ -49,10 +45,10 @@ static int run_parser_tests(void)
 			failures += 1;
 		}
 		else {
-			printf("%s -> %zu bytes\n", kParserTests[i], result.parse_tree.len);
+			printf("\n-- %s\n%s\n", kParserTests[i], result.parse_tree);
 		}
 
-		pg_query_free_protobuf_parse_result(result);
+		pg_query_free_parse_result(result);
 	}
 
 	return failures;
@@ -67,7 +63,6 @@ int main(void)
 
 	failures = run_parser_tests();
 
-	/* Optional: ensures all memory is freed upon program exit (Valgrind). */
 	pg_query_exit();
 
 	return (failures == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

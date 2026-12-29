@@ -43,8 +43,7 @@ target_sources(rgdb_headers INTERFACE
 
 if(RGDB_HAVE_PG_QUERY)
   add_executable(rgdb "rgdb.c")
-  target_link_libraries(rgdb PRIVATE storage os common rgdb_headers "${PG_QUERY_LIBRARY}")
-  target_include_directories(rgdb PRIVATE "${PG_QUERY_INCLUDE_DIR}")
+  target_link_libraries(rgdb PRIVATE storage os common rgdb_headers pg_query)
   rgdb_apply_c11_warnings(rgdb)
 
   target_sources(rgdb
