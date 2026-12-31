@@ -72,37 +72,10 @@ function(rgdb_apply_c11_warnings target)
 endfunction()
 
 # ---------------------------------------------------------------------------
-# pg_query (precompiled PostgreSQL parser). The checked-in library is a
-# Windows .lib; on other platforms look for a native pg_query library and skip
-# the rgdb executable if none is available so tests still build.
+# pg_query (libpg_query): fetched from upstream at a pinned tag and compiled
+# with the project toolchain so both x64 and x86 builds get a matching library.
 # ---------------------------------------------------------------------------
-set(PG_QUERY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib/parser")
-set(PG_QUERY_INCLUDE_DIR "${PG_QUERY_DIR}")
-set(PG_QUERY_LIBRARY "" CACHE FILEPATH "Path to the pg_query library")
-
-if(NOT PG_QUERY_LIBRARY)
-  if(MSVC)
-    if(EXISTS "${PG_QUERY_DIR}/pg_query.lib")
-      set(PG_QUERY_LIBRARY "${PG_QUERY_DIR}/pg_query.lib")
-    endif()
-  else()
-    find_library(RGDB_PG_QUERY_FOUND_LIBRARY
-      NAMES pg_query
-      PATHS "${PG_QUERY_DIR}"
-      NO_DEFAULT_PATH
-    )
-    if(RGDB_PG_QUERY_FOUND_LIBRARY)
-      set(PG_QUERY_LIBRARY "${RGDB_PG_QUERY_FOUND_LIBRARY}")
-    endif()
-  endif()
-endif()
-
-if(PG_QUERY_LIBRARY AND EXISTS "${PG_QUERY_LIBRARY}")
-  set(RGDB_HAVE_PG_QUERY TRUE)
-else()
-  set(RGDB_HAVE_PG_QUERY FALSE)
-  message(STATUS "pg_query library not found; skipping the rgdb executable")
-endif()
+include(cmake/libpg_query.cmake)
 
 add_subdirectory(src)
 
