@@ -1,0 +1,809 @@
+# vfs.test - VFS path operations (spec sections 2, 3, 4, 6).
+
+package require tcltest
+source [file join [file dirname [file normalize [info script]]] support.tcl]
+
+# --- open ------------------------------------------------------------------
+
+test vfs-1.1 "open creates, reports effective flags, and reopens" \
+    -setup {set dir [begin_test vfs-1.1]; set path "$dir/open.bin"} \
+    -body {
+        set f [alloc_handle]
+        set create_rw [os_flags OS_OPEN_CREATE OS_OPEN_READWRITE]
+        check_equal "open with create" \
+            [os_open [default_vfs] $path $f $create_rw] $create_rw
+        check_true "file exists" {[file exists $path]}
+        check_equal "close created" [os_call {os_close $f}] OS_OK
+
+        set g [alloc_handle]
+        check_equal "reopen read-write flags" \
+            [os_open [default_vfs] $path $g $::os::OS_OPEN_READWRITE] $::os::OS_OPEN_READWRITE
+        os_close $g
+
+        set h [alloc_handle]
+        check_equal "reopen read-only flags" \
+            [os_open [default_vfs] $path $h $::os::OS_OPEN_READONLY] $::os::OS_OPEN_READONLY
+        os_close $h
+
+        # CREATE on an existing file still reports the requested flags.
+        set k [alloc_handle]
+        check_equal "create existing reports flags" \
+            [os_open [default_vfs] $path $k $create_rw] $create_rw
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.2 "invalid open flag combinations are OS_INVAL" \
+    -setup {set dir [begin_test vfs-1.2]; set path "$dir/badflags.bin"} \
+    -body {
+        set bad_flags [list \
+            0 \
+            [os_flags OS_OPEN_READONLY OS_OPEN_READWRITE] \
+            $::os::OS_OPEN_EXCLUSIVE \
+            [os_flags OS_OPEN_READONLY OS_OPEN_EXCLUSIVE] \
+            [os_flags OS_OPEN_READWRITE OS_OPEN_EXCLUSIVE] \
+            $::os::OS_OPEN_CREATE \
+            0x10 \
+            [expr {[os_flags OS_OPEN_READONLY OS_OPEN_CREATE] | 0x80}]]
+        foreach flags $bad_flags {
+            set f [alloc_handle]
+            check_equal "flags $flags" \
+                [os_call [list os_open [default_vfs] $path $f $flags]] OS_INVAL
+            check_equal "failed handle $flags is closed" [os_call {os_read $f 1 0}] OS_ERROR
+        }
+        check_true "no file was created" {![file exists $path]}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.3 "open reports missing, directory, and non-directory errors" \
+    -setup {
+        set dir [begin_test vfs-1.3]
+        set path "$dir/file.bin"
+        make_file $path "x"
+        file mkdir "$dir/subdir"
+    } \
+    -body {
+        set f [alloc_handle]
+        check_equal "missing read-only" \
+            [os_call {os_open [default_vfs] "$dir/nope" $f $::os::OS_OPEN_READONLY}] OS_NOTFOUND
+        check_equal "missing read-write" \
+            [os_call {os_open [default_vfs] "$dir/nope" $f $::os::OS_OPEN_READWRITE}] OS_NOTFOUND
+        check_equal "directory" \
+            [os_call {os_open [default_vfs] "$dir/subdir" $f $::os::OS_OPEN_READONLY}] OS_ISDIR
+        check_equal "directory trailing slash" \
+            [os_call {os_open [default_vfs] "$dir/subdir/" $f $::os::OS_OPEN_READONLY}] OS_ISDIR
+        check_equal "regular file as path component" \
+            [os_call {os_open [default_vfs] "$path/child" $f $::os::OS_OPEN_READONLY}] OS_NOTDIR
+        check_equal "deep regular file as path component" \
+            [os_call {os_open [default_vfs] "$path/child/grandchild" $f $::os::OS_OPEN_READONLY}] OS_NOTDIR
+        check_equal "failed open leaves closed handle" [os_call {os_read $f 1 0}] OS_ERROR
+        check_equal "failed handle closes" [os_call {os_close $f}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.4 "CREATE|EXCLUSIVE creates once and refuses existing paths" \
+    -setup {set dir [begin_test vfs-1.4]; set path "$dir/exclusive.bin"} \
+    -body {
+        set flags [os_flags OS_OPEN_CREATE OS_OPEN_EXCLUSIVE OS_OPEN_READWRITE]
+        set f [alloc_handle]
+        check_equal "exclusive create new file" [os_open [default_vfs] $path $f $flags] $flags
+        write $f "A" 0
+        os_close $f
+
+        set g [alloc_handle]
+        check_equal "exclusive create existing file" \
+            [os_call {os_open [default_vfs] $path $g $flags}] OS_EXISTS
+        check_equal "failed handle remains closed" [os_call {os_read $g 1 0}] OS_ERROR
+        check_equal "failed handle closes" [os_call {os_close $g}] OS_OK
+
+        set h [open_ro $path]
+        check_equal "existing content untouched" [os_read $h 1 0] "A"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.5 "READONLY|CREATE creates an empty file with a read-only handle" \
+    -setup {set dir [begin_test vfs-1.5]; set path "$dir/ro_create.bin"} \
+    -body {
+        set flags [os_flags OS_OPEN_CREATE OS_OPEN_READONLY]
+        set f [alloc_handle]
+        check_equal "open flags" [os_open [default_vfs] $path $f $flags] $flags
+        check_true "file exists" {[file exists $path]}
+        check_equal "size is zero" [file_size $f] 0
+        check_equal "write is refused on read-only handle" [os_call {write $f x 0}] OS_READONLY
+        os_close $f
+        set g [open_rw $path]
+        check_equal "file is writable through a new handle" [write $g "ok" 0] 2
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.6 "a read-only file refuses read-write opens but allows read opens" \
+    -setup {
+        set dir [begin_test vfs-1.6]
+        set path "$dir/attr_ro.bin"
+        make_file $path "data"
+        file attributes $path -readonly 1
+    } \
+    -body {
+        set f [alloc_handle]
+        check_equal "read-write open" \
+            [os_call {os_open [default_vfs] $path $f $::os::OS_OPEN_READWRITE}] OS_PERM
+        check_equal "failed read-write handle closed" [os_call {os_read $f 1 0}] OS_ERROR
+        set g [open_ro $path]
+        check_equal "read-only open" [os_read $g 4 0] "data"
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+test vfs-1.7 "unicode paths work across open, metadata, and remove" \
+    -setup {set dir [begin_test vfs-1.7]; set path "$dir/测试_é_😀.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "write" [write $f "unicode" 0] 7
+        os_close $f
+        check_equal "size" [dict get [path_info [default_vfs] $path] size] 7
+        check_equal "exists" [access [default_vfs] $path $::os::OS_ACCESS_EXISTS] 1
+        set g [open_ro $path]
+        check_equal "read" [os_read $g 7 0] "unicode"
+        os_close $g
+        check_equal "remove" [os_call {remove [default_vfs] $path 0}] OS_OK
+        check_true "path gone" {![file exists $path]}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.8 "mixed slash styles resolve to the same file" \
+    -setup {
+        set dir [begin_test vfs-1.8]
+        file mkdir "$dir/sub"
+        make_file "$dir/sub/mix.bin" "mixed"
+    } \
+    -body {
+        set v [default_vfs]
+        set p1 "$dir/sub\\mix.bin"
+        set p2 "$dir\\sub/mix.bin"
+        check_equal "size via mixed path 1" [dict get [path_info $v $p1] size] 5
+        check_equal "size via mixed path 2" [dict get [path_info $v $p2] size] 5
+        set f [open_tracked $p1 $::os::OS_OPEN_READONLY]
+        check_equal "read via mixed path" [os_read $f 5 0] "mixed"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-1.9 "extended-length prefix is accepted for existing paths" \
+    -setup {set dir [begin_test vfs-1.9]; set path "$dir/ext.bin"} \
+    -body {
+        set abs_native [file nativename [file normalize $path]]
+        set extended "\\\\?\\$abs_native"
+        set flags [os_flags OS_OPEN_CREATE OS_OPEN_READWRITE]
+        set f [alloc_handle]
+        check_equal "create through extended path" [os_open [default_vfs] $extended $f $flags] $flags
+        check_equal "write through extended path" [write $f "ext" 0] 3
+        os_close $f
+        check_equal "path_info through normal path" [dict get [path_info [default_vfs] $path] size] 3
+        set g [open_ro $path]
+        check_equal "read through normal path" [os_read $g 3 0] "ext"
+        os_close $g
+        set resolved [full_pathname [default_vfs] $extended]
+        check_equal "full_pathname normalizes extended path" \
+            [file normalize $resolved] [file normalize $path]
+        check_equal "remove through normal path" [os_call {remove [default_vfs] $path 0}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- remove ----------------------------------------------------------------
+
+test vfs-2.1 "remove deletes files and reports errors" \
+    -setup {
+        set dir [begin_test vfs-2.1]
+        set a "$dir/a.bin"
+        set b "$dir/b.bin"
+        make_file $a "A"
+        make_file $b "B"
+        file mkdir "$dir/sub"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "remove plain file" [os_call {remove $v $a 0}] OS_OK
+        check_true "a is gone" {![file exists $a]}
+        check_equal "remove missing" [os_call {remove $v $a 0}] OS_NOTFOUND
+        check_equal "remove missing with sync_dir" [os_call {remove $v $a 1}] OS_NOTFOUND
+        check_equal "remove file with sync_dir" [os_call {remove $v $b 1}] OS_OK
+        check_true "b is gone" {![file exists $b]}
+        check_equal "remove directory" [os_call {remove $v "$dir/sub" 0}] OS_ISDIR
+        check_true "directory still exists" {[file isdirectory "$dir/sub"]}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-2.2 "remove and rmdir handle read-only entries when the parent allows it" \
+    -setup {
+        set dir [begin_test vfs-2.2]
+        set file_path "$dir/ro.bin"
+        set sub "$dir/ro_dir"
+        make_file $file_path "x"
+        file mkdir $sub
+    } \
+    -body {
+        file attributes $file_path -readonly 1
+        check_equal "remove read-only file" [os_call {remove [default_vfs] $file_path 0}] OS_OK
+        check_true "read-only file is gone" {![file exists $file_path]}
+
+        file attributes $sub -readonly 1
+        check_equal "sync_dir on read-only directory" \
+            [os_call {sync_dir [default_vfs] $sub}] OS_OK
+        check_equal "remove on read-only directory" \
+            [os_call {remove [default_vfs] $sub 0}] OS_ISDIR
+        check_equal "rmdir read-only directory" [os_call {rmdir [default_vfs] $sub}] OS_OK
+        check_true "read-only directory is gone" {![file exists $sub]}
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $file_path -readonly 0}
+        catch {file attributes $sub -readonly 0}
+        end_test
+    } \
+    -result ok
+
+# --- mkdir / rmdir ---------------------------------------------------------
+
+test vfs-3.1 "mkdir creates one level and reports existing or missing parents" \
+    -setup {
+        set dir [begin_test vfs-3.1]
+        set file_path "$dir/plain.bin"
+        make_file $file_path "x"
+    } \
+    -body {
+        set v [default_vfs]
+        set newdir "$dir/newdir"
+        check_equal "mkdir" [os_call {mkdir $v $newdir}] OS_OK
+        check_equal "mkdir reports directory" [dict get [path_info $v $newdir] is_dir] 1
+        check_equal "mkdir reports size 0" [dict get [path_info $v $newdir] size] 0
+        check_equal "mkdir existing directory" [os_call {mkdir $v $newdir}] OS_EXISTS
+        check_equal "mkdir existing file" [os_call {mkdir $v $file_path}] OS_EXISTS
+        check_equal "mkdir nested child" [os_call {mkdir $v "$newdir/child"}] OS_OK
+        check_equal "mkdir missing parent" [os_call {mkdir $v "$dir/no_parent/child"}] OS_NOTFOUND
+        check_true "missing parent was not created" {![file exists "$dir/no_parent"]}
+        check_equal "mkdir under regular file" [os_call {mkdir $v "$file_path/child"}] OS_NOTDIR
+        check_equal "mkdir trailing slash" [os_call {mkdir $v "$dir/trailing/"}] OS_OK
+        check_equal "mkdir unicode" [os_call {mkdir $v "$dir/目录_é"}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-3.2 "rmdir removes only empty directories and reports errors" \
+    -setup {
+        set dir [begin_test vfs-3.2]
+        set file_path "$dir/plain.bin"
+        make_file $file_path "x"
+    } \
+    -body {
+        set v [default_vfs]
+        set d "$dir/rmme"
+        check_equal "mkdir target" [os_call {mkdir $v $d}] OS_OK
+        make_file "$d/child.bin" "c"
+        set rc [os_call {rmdir $v $d}]
+        check_in "rmdir non-empty refused" $rc {OS_ERROR OS_BUSY OS_PERM}
+        check_true "non-empty directory still exists" {[file isdirectory $d]}
+        check_equal "remove child" [os_call {remove $v "$d/child.bin" 0}] OS_OK
+        check_equal "rmdir empty" [os_call {rmdir $v $d}] OS_OK
+        check_true "empty directory gone" {![file exists $d]}
+        check_equal "rmdir missing" [os_call {rmdir $v $d}] OS_NOTFOUND
+        check_equal "rmdir regular file" [os_call {rmdir $v $file_path}] OS_NOTDIR
+        check_equal "mkdir trailing slash target" [os_call {mkdir $v "$dir/tr/"}] OS_OK
+        check_equal "rmdir trailing slash target" [os_call {rmdir $v "$dir/tr/"}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- access ----------------------------------------------------------------
+
+test vfs-4.1 "access checks existing and missing paths for all three flags" \
+    -setup {
+        set dir [begin_test vfs-4.1]
+        set file_path "$dir/access.bin"
+        make_file $file_path "x"
+        file mkdir "$dir/sub"
+    } \
+    -body {
+        set v [default_vfs]
+        foreach flag [list $::os::OS_ACCESS_EXISTS $::os::OS_ACCESS_READ \
+                           $::os::OS_ACCESS_READWRITE] {
+            check_equal "file flag $flag" [access $v $file_path $flag] 1
+            check_equal "dir flag $flag" [access $v "$dir/sub" $flag] 1
+            check_equal "missing flag $flag" [access $v "$dir/missing" $flag] 0
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-4.2 "access reflects the read-only file attribute" \
+    -setup {
+        set dir [begin_test vfs-4.2]
+        set path "$dir/ro_access.bin"
+        make_file $path "x"
+    } \
+    -body {
+        set v [default_vfs]
+        file attributes $path -readonly 1
+        check_equal "exists" [access $v $path $::os::OS_ACCESS_EXISTS] 1
+        check_equal "read" [access $v $path $::os::OS_ACCESS_READ] 1
+        check_equal "read-write denied" [access $v $path $::os::OS_ACCESS_READWRITE] 0
+        file attributes $path -readonly 0
+        check_equal "read-write allowed again" [access $v $path $::os::OS_ACCESS_READWRITE] 1
+        file attributes $path -hidden 1
+        check_equal "hidden file still accessible" [access $v $path $::os::OS_ACCESS_READWRITE] 1
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        catch {file attributes $path -hidden 0}
+        end_test
+    } \
+    -result ok
+
+test vfs-4.3 "access rejects invalid flags" \
+    -setup {set dir [begin_test vfs-4.3]; set path "$dir/a.bin"; make_file $path "x"} \
+    -body {
+        set v [default_vfs]
+        foreach flag [list 0 1 99 103 104 200 -1 201 202 203] {
+            check_equal "flag $flag" [os_call [list access $v $path $flag]] OS_INVAL
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-4.4 "directory ACCESS_READWRITE reflects actual writability" \
+    -setup {set dir [begin_test vfs-4.4]; set path "$dir/ro_dir"} \
+    -body {
+        set v [default_vfs]
+        file mkdir $path
+        # On Windows the READONLY attribute on a directory does not stop
+        # creating children; access must report the real permission.
+        file attributes $path -readonly 1
+        check_equal "directory is writable" [access $v $path $::os::OS_ACCESS_READWRITE] 1
+        check_equal "directory readable" [access $v $path $::os::OS_ACCESS_READ] 1
+        check_equal "mkdir inside read-only-attribute directory" \
+            [os_call {mkdir $v "$path/child"}] OS_OK
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+# --- path_info -------------------------------------------------------------
+
+test vfs-5.1 "path_info reports metadata and errors" \
+    -setup {
+        set dir [begin_test vfs-5.1]
+        set file_path "$dir/info.bin"
+        make_file $file_path "hello"
+        file mkdir "$dir/sub"
+        make_file "$dir/sub/child.bin" "child"
+    } \
+    -body {
+        set v [default_vfs]
+        set info [path_info $v $file_path]
+        check_equal "field names" [lsort [dict keys $info]] {is_dir is_readonly mtime_ms size}
+        check_equal "file size" [dict get $info size] 5
+        check_equal "file is_dir" [dict get $info is_dir] 0
+        check_equal "file is_readonly" [dict get $info is_readonly] 0
+        check_true "file mtime wide" {[dict get $info mtime_ms] > 1000000000000}
+
+        set dinfo [path_info $v "$dir/sub"]
+        check_equal "directory is_dir" [dict get $dinfo is_dir] 1
+        check_equal "directory size is 0 even when non-empty" [dict get $dinfo size] 0
+        check_equal "directory trailing slash" [dict get [path_info $v "$dir/sub/"] is_dir] 1
+
+        check_equal "missing path" [os_call {path_info $v "$dir/missing"}] OS_NOTFOUND
+        check_equal "file path component" [os_call {path_info $v "$file_path/child"}] OS_NOTDIR
+        check_equal "deeper file path component" [os_call {path_info $v "$file_path/child/x"}] OS_NOTDIR
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-5.2 "path_info follows directory links" \
+    -constraints dirLink \
+    -setup {set dir [begin_test vfs-5.2]} \
+    -body {
+        set target [file normalize "$dir/target"]
+        file mkdir $target
+        make_file "$target/inside.bin" "inside"
+        set link "$dir/link"
+        file link -symbolic $link [file nativename $target]
+        set v [default_vfs]
+        set info [path_info $v $link]
+        check_equal "link target is a directory" [dict get $info is_dir] 1
+        check_equal "file inside link" [dict get [path_info $v "$link/inside.bin"] size] 6
+        set resolved [full_pathname $v $link]
+        check_equal "full_pathname resolves link" \
+            [file normalize $resolved] [file normalize $target]
+        check_equal "access follows link" [access $v "$link/inside.bin" $::os::OS_ACCESS_EXISTS] 1
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-5.3 "path_info is_readonly on a directory matches actual writability" \
+    -setup {set dir [begin_test vfs-5.3]; set path "$dir/ro_attr_dir"} \
+    -body {
+        set v [default_vfs]
+        file mkdir $path
+        file attributes $path -readonly 1
+        check_equal "access says writable" [access $v $path $::os::OS_ACCESS_READWRITE] 1
+        check_equal "mkdir inside succeeds" [os_call {mkdir $v "$path/child"}] OS_OK
+        # Spec 4.1: is_readonly is non-zero if the user cannot write the entry.
+        check_equal "path_info is_readonly" [dict get [path_info $v $path] is_readonly] 0
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+# --- sync_dir / sync_parent_dir -------------------------------------------
+
+test vfs-6.1 "sync_dir flushes directories and reports path errors" \
+    -setup {
+        set dir [begin_test vfs-6.1]
+        set file_path "$dir/file.bin"
+        make_file $file_path "x"
+        file mkdir "$dir/sub"
+        file mkdir "$dir/ro_sub"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "directory" [os_call {sync_dir $v "$dir/sub"}] OS_OK
+        check_equal "directory trailing slash" [os_call {sync_dir $v "$dir/sub/"}] OS_OK
+        file attributes "$dir/ro_sub" -readonly 1
+        check_equal "read-only directory" [os_call {sync_dir $v "$dir/ro_sub"}] OS_OK
+        check_equal "missing directory" [os_call {sync_dir $v "$dir/missing"}] OS_NOTFOUND
+        check_equal "regular file" [os_call {sync_dir $v $file_path}] OS_NOTDIR
+        set empty_rc [os_call {sync_dir $v ""}]
+        check_in "empty path" $empty_rc {OS_INVAL OS_NOTFOUND}
+        ok
+    } \
+    -cleanup {
+        catch {file attributes "$dir/ro_sub" -readonly 0}
+        end_test
+    } \
+    -result ok
+
+test vfs-7.1 "sync_parent_dir succeeds after create, mkdir, and remove" \
+    -setup {
+        set dir [begin_test vfs-7.1]
+        set file_path "$dir/file.bin"
+        make_file $file_path "x"
+        file mkdir "$dir/sub"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "after mkdir" [os_call {sync_parent_dir $v "$dir/sub"}] OS_OK
+        check_equal "after create" [os_call {sync_parent_dir $v $file_path}] OS_OK
+        check_equal "missing target with existing parent" \
+            [os_call {sync_parent_dir $v "$dir/orphan.bin"}] OS_OK
+        check_equal "directory with trailing slash" [os_call {sync_parent_dir $v "$dir/sub/"}] OS_OK
+        check_equal "bare relative name" [os_call {sync_parent_dir $v "orphan_in_cwd"}] OS_OK
+        check_equal "after remove" [os_call {remove $v $file_path 1}] OS_OK
+        check_equal "sync parent after remove" [os_call {sync_parent_dir $v $file_path}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-7.2 "sync_parent_dir rejects invalid and missing parents" \
+    -setup {
+        set dir [begin_test vfs-7.2]
+        set file_path "$dir/file.bin"
+        make_file $file_path "x"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "missing parent" [os_call {sync_parent_dir $v "$dir/no_parent/child"}] OS_NOTFOUND
+        check_equal "regular file as parent" [os_call {sync_parent_dir $v "$file_path/child"}] OS_NOTDIR
+        check_equal "deeper regular file parent" \
+            [os_call {sync_parent_dir $v "$file_path/child/grandchild"}] OS_NOTDIR
+        check_equal "empty path" [os_call {sync_parent_dir $v ""}] OS_INVAL
+        check_equal "drive root" [os_call {sync_parent_dir $v "C:/"}] OS_INVAL
+        check_equal "current drive root" [os_call {sync_parent_dir $v "/"}] OS_INVAL
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-7.3 "sync_parent_dir resolves dotdot components safely" \
+    -setup {
+        set dir [begin_test vfs-7.3]
+        make_file "$dir/file.bin" "x"
+        file mkdir "$dir/sub"
+    } \
+    -body {
+        set v [default_vfs]
+        # Existing intermediate directory: dotdot is valid.
+        check_equal "existing dir before dotdot" \
+            [os_call {sync_parent_dir $v "$dir/sub/../file.bin"}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-7.4 "sync_parent_dir does not normalize away a missing component" \
+    -setup {
+        set dir [begin_test vfs-7.4]
+        make_file "$dir/file.bin" "x"
+    } \
+    -body {
+        set v [default_vfs]
+        # Missing component before dotdot must not be treated as existing.
+        set rc [os_call {sync_parent_dir $v "$dir/missing/../orphan.bin"}]
+        check_in "missing component before dotdot" $rc {OS_NOTFOUND OS_NOTDIR}
+        # A regular file is not a directory to traverse through.
+        set rc [os_call {sync_parent_dir $v "$dir/file.bin/../orphan.bin"}]
+        check_in "regular file before dotdot" $rc {OS_NOTFOUND OS_NOTDIR}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-7.5 "sync_parent_dir resolves parents through directory links" \
+    -constraints dirLink \
+    -setup {set dir [begin_test vfs-7.5]} \
+    -body {
+        set target [file normalize "$dir/target"]
+        file mkdir $target
+        set link "$dir/link"
+        file link -symbolic $link [file nativename $target]
+        check_equal "parent through link" \
+            [os_call {sync_parent_dir [default_vfs] "$link/missing_child.bin"}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- full_pathname ---------------------------------------------------------
+
+test vfs-8.1 "full_pathname returns normalized absolute paths" \
+    -setup {
+        set dir [begin_test vfs-8.1]
+        set file_path "$dir/abs.bin"
+        make_file $file_path "x"
+        file mkdir "$dir/sub"
+    } \
+    -body {
+        set v [default_vfs]
+        set got [full_pathname $v $file_path]
+        check_equal "existing relative path" \
+            [file normalize $got] [file normalize $file_path]
+        set got [full_pathname $v "$dir/sub/../missing.bin"]
+        check_equal "missing path is lexically normalized" \
+            [file normalize $got] [file normalize "$dir/missing.bin"]
+        set abs_missing "C:/definitely_missing_dir/child"
+        set got [full_pathname $v $abs_missing]
+        check_equal "absolute missing path not prefixed with cwd" \
+            [file normalize $got] [file normalize $abs_missing]
+        check_true "cwd not prepended" {
+            [string first [file normalize [pwd]] [file normalize $got]] == -1
+        }
+        set got [full_pathname $v "."]
+        check_equal "dot resolves to cwd" [file normalize $got] [file normalize [pwd]]
+        set abs_existing [file normalize $file_path]
+        set got [full_pathname $v $abs_existing]
+        check_equal "absolute existing path" [file normalize $got] $abs_existing
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-8.2 "full_pathname enforces the output buffer size" \
+    -setup {set dir [begin_test vfs-8.2]; set file_path "$dir/buf.bin"; make_file $file_path "x"} \
+    -body {
+        set v [default_vfs]
+        set expected [full_pathname $v $file_path]
+        set needed [string length $expected]
+        check_equal "exact fit plus NUL" [full_pathname $v $file_path [expr {$needed + 1}]] $expected
+        check_equal "extra slack" [full_pathname $v $file_path [expr {$needed + 2}]] $expected
+        check_equal "one byte too short" [os_call {full_pathname $v $file_path $needed}] OS_INVAL
+        check_equal "tiny buffer" [os_call {full_pathname $v $file_path 1}] OS_INVAL
+        check_equal "zero buffer" [os_call {full_pathname $v $file_path 0}] OS_INVAL
+        check_equal "negative buffer" [os_call {full_pathname $v $file_path -5}] OS_INVAL
+        check_equal "empty path" [os_call {full_pathname $v ""}] OS_INVAL
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-8.3 "full_pathname handles unicode paths" \
+    -setup {set dir [begin_test vfs-8.3]; set path "$dir/路径_é_😀.bin"; make_file $path "u"} \
+    -body {
+        set got [full_pathname [default_vfs] $path]
+        check_equal "unicode path normalizes" [file normalize $got] [file normalize $path]
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- rename ----------------------------------------------------------------
+
+test vfs-9.1 "rename rejects unknown flag bits" \
+    -setup {set dir [begin_test vfs-9.1]; set a "$dir/a.bin"; make_file $a "A"} \
+    -body {
+        set v [default_vfs]
+        set b "$dir/b.bin"
+        foreach flags [list 0x04 0x08 0x80 -1] {
+            check_equal "flags $flags" [os_call [list os_rename $v $a $b $flags]] OS_INVAL
+            check_true "source survives flags $flags" {[file exists $a]}
+        }
+        check_true "destination not created" {![file exists $b]}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-9.2 "rename without replace refuses an existing destination" \
+    -setup {
+        set dir [begin_test vfs-9.2]
+        set a "$dir/a.bin"
+        set b "$dir/b.bin"
+        make_file $a "AAAA"
+        make_file $b "BBBB"
+    } \
+    -body {
+        check_equal "no-replace collision" [os_call {os_rename [default_vfs] $a $b 0}] OS_EXISTS
+        set fa [open_ro $a]
+        set fb [open_ro $b]
+        check_equal "source unchanged" [os_read $fa 4 0] "AAAA"
+        check_equal "destination unchanged" [os_read $fb 4 0] "BBBB"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-9.3 "rename replaces atomically and supports sync_dir" \
+    -setup {
+        set dir [begin_test vfs-9.3]
+        set a "$dir/a.bin"
+        set b "$dir/b.bin"
+        make_file $a "AAAA"
+        make_file $b "BBBB"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "replace" [os_call {os_rename $v $a $b [os_flags OS_RENAME_REPLACE]}] OS_OK
+        check_true "source gone" {![file exists $a]}
+        set f [open_ro $b]
+        check_equal "destination has source bytes" [os_read $f 4 0] "AAAA"
+        os_close $f
+        check_equal "replace and sync dir" \
+            [os_call {os_rename $v $b $a [os_flags OS_RENAME_REPLACE OS_RENAME_SYNC_DIR]}] OS_OK
+        check_equal "sync-dir-only rename to missing destination" \
+            [os_call {os_rename $v $a $b [os_flags OS_RENAME_SYNC_DIR]}] OS_OK
+        check_equal "sync-dir-only rename back" \
+            [os_call {os_rename $v $b $a [os_flags OS_RENAME_SYNC_DIR]}] OS_OK
+        set g [open_ro $a]
+        check_equal "content survives flags" [os_read $g 4 0] "AAAA"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-9.4 "rename failures leave source and destination intact" \
+    -setup {
+        set dir [begin_test vfs-9.4]
+        set c "$dir/c.bin"
+        set d "$dir/d.bin"
+        make_file $c "CCCC"
+        make_file $d "DDDD"
+    } \
+    -body {
+        set v [default_vfs]
+        set missing "$dir/missing.bin"
+        check_equal "missing source with replace" \
+            [os_call {os_rename $v $missing $d [os_flags OS_RENAME_REPLACE]}] OS_NOTFOUND
+        set fd [open_ro $d]
+        check_equal "destination untouched after missing source" [os_read $fd 4 0] "DDDD"
+        os_close $fd
+
+        check_equal "missing destination parent" \
+            [os_call {os_rename $v $c "$dir/no_parent/dest.bin" [os_flags OS_RENAME_SYNC_DIR]}] OS_NOTFOUND
+        set fc [open_ro $c]
+        check_equal "source untouched after missing parent" [os_read $fc 4 0] "CCCC"
+        os_close $fc
+
+        check_equal "destination parent is a regular file" \
+            [os_call {os_rename $v $c "$d/child.bin" 0}] OS_NOTDIR
+        check_true "source still present after notdir" {[file exists $c]}
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-9.5 "rename moves directories and refuses destructive collisions" \
+    -setup {
+        set dir [begin_test vfs-9.5]
+        file mkdir "$dir/dir1"
+        make_file "$dir/dir1/inside.bin" "inside"
+        make_file "$dir/file.bin" "FILE"
+        file mkdir "$dir/empty_dest"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "rename directory with sync" \
+            [os_call {os_rename $v "$dir/dir1" "$dir/dir2" [os_flags OS_RENAME_SYNC_DIR]}] OS_OK
+        check_true "old directory gone" {![file exists "$dir/dir1"]}
+        check_equal "new directory is directory" [dict get [path_info $v "$dir/dir2"] is_dir] 1
+        set f [open_ro "$dir/dir2/inside.bin"]
+        check_equal "directory content moved" [os_read $f 6 0] "inside"
+        os_close $f
+        check_equal "sync parent of moved directory" \
+            [os_call {sync_parent_dir $v "$dir/dir2"}] OS_OK
+
+        file mkdir "$dir/dir3"
+        check_equal "rename directory onto existing directory" \
+            [os_call {os_rename $v "$dir/dir2" "$dir/dir3" 0}] OS_EXISTS
+        check_true "both directories still exist" {
+            [file isdirectory "$dir/dir2"] && [file isdirectory "$dir/dir3"]
+        }
+
+        # Replacing a directory with a regular file must not silently
+        # destroy either entry.
+        set rc [os_call {os_rename $v "$dir/file.bin" "$dir/empty_dest" [os_flags OS_RENAME_REPLACE]}]
+        check_in "file over directory" $rc {OS_PERM OS_ISDIR OS_EXISTS OS_ERROR}
+        check_true "file and directory survive refusal" {
+            [file isfile "$dir/file.bin"] && [file isdirectory "$dir/empty_dest"]
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test vfs-9.6 "rename handles unicode names and same-path safety" \
+    -setup {
+        set dir [begin_test vfs-9.6]
+        set a "$dir/数据.bin"
+        set b "$dir/新名字.bin"
+        make_file $a "data"
+    } \
+    -body {
+        set v [default_vfs]
+        check_equal "unicode rename" [os_call {os_rename $v $a $b [os_flags OS_RENAME_REPLACE]}] OS_OK
+        check_true "old unicode name gone" {![file exists $a]}
+        set f [open_ro $b]
+        check_equal "unicode content moved" [os_read $f 4 0] "data"
+        os_close $f
+
+        set rc [os_call {os_rename $v $b $b 0}]
+        check_in "rename onto itself" $rc {OS_OK OS_EXISTS}
+        check_true "same-path rename keeps file" {[file exists $b]}
+        set g [open_ro $b]
+        check_equal "same-path rename keeps content" [os_read $g 4 0] "data"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+tcltest::cleanupTests

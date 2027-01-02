@@ -7,9 +7,6 @@
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/out/build/${presetName}",
             "installDir": "${sourceDir}/out/install/${presetName}",
-            "cacheVariables": {
-                "CMAKE_C_COMPILER": "cl.exe"
-            },
             "condition": {
                 "type": "equals",
                 "lhs": "${hostSystemName}",
@@ -17,9 +14,25 @@
             }
         },
         {
-            "name": "x64-debug",
-            "displayName": "x64 Debug",
+            "name": "windows-msvc-base",
+            "hidden": true,
             "inherits": "windows-base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "cl.exe"
+            }
+        },
+        {
+            "name": "windows-clang-cl-base",
+            "hidden": true,
+            "inherits": "windows-base",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER": "clang-cl.exe"
+            }
+        },
+        {
+            "name": "x64-debug",
+            "displayName": "x64 Debug (MSVC)",
+            "inherits": "windows-msvc-base",
             "architecture": {
                 "value": "x64",
                 "strategy": "external"
@@ -31,17 +44,16 @@
         },
         {
             "name": "x64-release",
-            "displayName": "x64 Release",
+            "displayName": "x64 Release (MSVC)",
             "inherits": "x64-debug",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
-                "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "$env{VSINSTALLDIR}Common7/IDE/CommonExtensions/Microsoft/CMake/cmake/Microsoft/SegmentHeap.cmake"
+                "CMAKE_BUILD_TYPE": "Release"
             }
         },
         {
             "name": "x86-debug",
-            "displayName": "x86 Debug",
-            "inherits": "windows-base",
+            "displayName": "x86 Debug (MSVC)",
+            "inherits": "windows-msvc-base",
             "architecture": {
                 "value": "x86",
                 "strategy": "external"
@@ -53,11 +65,31 @@
         },
         {
             "name": "x86-release",
-            "displayName": "x86 Release",
+            "displayName": "x86 Release (MSVC)",
             "inherits": "x86-debug",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
+            "name": "x64-debug-clang",
+            "displayName": "x64 Debug (clang-cl)",
+            "inherits": "windows-clang-cl-base",
+            "architecture": {
+                "value": "x64",
+                "strategy": "external"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
                 "CMAKE_PROJECT_TOP_LEVEL_INCLUDES": "$env{VSINSTALLDIR}Common7/IDE/CommonExtensions/Microsoft/CMake/cmake/Microsoft/SegmentHeap.cmake"
+            }
+        },
+        {
+            "name": "x64-release-clang",
+            "displayName": "x64 Release (clang-cl)",
+            "inherits": "x64-debug-clang",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
             }
         },
         {
@@ -117,6 +149,22 @@
         {
             "name": "x86-release",
             "configurePreset": "x86-release"
+        },
+        {
+            "name": "x64-debug-clang",
+            "configurePreset": "x64-debug-clang"
+        },
+        {
+            "name": "x64-release-clang",
+            "configurePreset": "x64-release-clang"
+        },
+        {
+            "name": "linux-debug",
+            "configurePreset": "linux-debug"
+        },
+        {
+            "name": "macos-debug",
+            "configurePreset": "macos-debug"
         }
     ],
     "testPresets": [
@@ -130,6 +178,20 @@
         {
             "name": "x64-release",
             "configurePreset": "x64-release",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "x64-debug-clang",
+            "configurePreset": "x64-debug-clang",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "x64-release-clang",
+            "configurePreset": "x64-release-clang",
             "output": {
                 "outputOnFailure": true
             }

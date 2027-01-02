@@ -1,0 +1,521 @@
+# io.test - file methods (spec sections 1, 3.2, 5).
+
+package require tcltest
+source [file join [file dirname [file normalize [info script]]] support.tcl]
+
+# --- positional read/write/truncate ---------------------------------------
+
+test io-1.1 "create, write, truncate, and read back" \
+    -setup {set dir [begin_test io-1.1]; set path "$dir/basic.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "write count" [write $f "hello world" 0] 11
+        check_equal "size after write" [file_size $f] 11
+        check_equal "truncate" [os_call {truncate $f 5}] OS_OK
+        check_equal "size after truncate" [file_size $f] 5
+        check_equal "read back" [os_read $f 64 0] "hello"
+        check_equal "read at old EOF" [os_read $f 1 100] ""
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-1.2 "positional I/O does not use a shared stream position" \
+    -setup {set dir [begin_test io-1.2]; set path "$dir/pos.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "initial write" [write $f "0123456789" 0] 10
+        check_equal "overwrite middle" [write $f "AB" 4] 2
+        check_equal "full read" [os_read $f 10 0] "0123AB6789"
+        # Reading at an offset must not move where the next write lands.
+        check_equal "partial read" [os_read $f 2 4] "AB"
+        check_equal "write after reads" [write $f "XYZ" 10] 3
+        check_equal "size after extending write" [file_size $f] 13
+        check_equal "full read after extend" [os_read $f 13 0] "0123AB6789XYZ"
+        check_equal "read tail" [os_read $f 3 10] "XYZ"
+        check_equal "write at zero" [write $f "Q" 0] 1
+        check_equal "head read" [os_read $f 1 0] "Q"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-1.3 "binary data including NUL bytes round-trips" \
+    -setup {set dir [begin_test io-1.3]; set path "$dir/bin.dat"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "hex write count" [write $f "00010200ff7f" 0 -hex] 6
+        check_equal "hex read" [os_read $f 6 0 -hex] "00010200ff7f"
+        check_equal "middle read" [os_read $f 2 3 -hex] "00ff"
+        check_equal "size" [file_size $f] 6
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-1.4 "writing beyond EOF creates a zero-filled hole" \
+    -setup {set dir [begin_test io-1.4]; set path "$dir/sparse.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "write at offset 5" [write $f "XY" 5] 2
+        check_equal "size includes hole" [file_size $f] 7
+        check_equal "hole is zero-filled" [os_read $f 7 0 -hex] "00000000005859"
+        check_equal "overwrite in hole" [write $f "Z" 5] 1
+        check_equal "content after overwrite" [os_read $f 7 0 -hex] "00000000005a59"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-1.5 "short reads, EOF, and zero-length reads" \
+    -setup {set dir [begin_test io-1.5]; set path "$dir/eof.bin"; make_file $path "abcdef"} \
+    -body {
+        set f [open_ro $path]
+        check_equal "short read at offset 4" [os_read $f 10 4] "ef"
+        check_equal "read last byte" [os_read $f 2 5] "f"
+        check_equal "read at EOF" [os_read $f 1 6] ""
+        check_equal "read past EOF" [os_read $f 1 100] ""
+        check_equal "zero-length read at start" [os_read $f 0 0] ""
+        check_equal "zero-length read at EOF" [os_read $f 0 6] ""
+        check_equal "zero-length read past EOF" [os_read $f 0 100] ""
+        check_equal "zero-length read at INT64_MAX" [os_read $f 0 9223372036854775807] ""
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-1.6 "zero-length writes never change the file" \
+    -setup {set dir [begin_test io-1.6]; set path "$dir/zero.bin"; make_file $path "abc"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "zero write at 0" [write $f "" 0] 0
+        check_equal "zero write past EOF" [write $f "" 10] 0
+        check_equal "size unchanged" [file_size $f] 3
+        check_equal "content unchanged" [os_read $f 3 0] "abc"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- invalid arguments -----------------------------------------------------
+
+test io-2.1 "read and write reject negative and overflowing ranges" \
+    -setup {set dir [begin_test io-2.1]; set path "$dir/args.bin"; make_file $path "abc"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "read negative amount" [os_call {os_read $f -1 0}] OS_INVAL
+        check_equal "read negative offset" [os_call {os_read $f 1 -1}] OS_INVAL
+        check_equal "read zero at negative offset" [os_call {os_read $f 0 -1}] OS_INVAL
+        check_equal "read at INT64_MAX" [os_call {os_read $f 1 9223372036854775807}] OS_INVAL
+        check_equal "read amount over int" [os_call {os_read $f 2147483648 0}] OS_INVAL
+        check_equal "write negative offset" [os_call {write $f x -1}] OS_INVAL
+        check_equal "write at INT64_MAX" [os_call {write $f x 9223372036854775807}] OS_INVAL
+        check_equal "file untouched" [os_read $f 3 0] "abc"
+        check_equal "size untouched" [file_size $f] 3
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-2.2 "truncate and preallocate reject invalid sizes" \
+    -setup {set dir [begin_test io-2.2]; set path "$dir/sizes.bin"; make_file $path "abc"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "truncate negative" [os_call {truncate $f -1}] OS_INVAL
+        check_equal "preallocate negative" [os_call {preallocate $f -1}] OS_INVAL
+        check_equal "preallocate INT64_MAX" [os_call {preallocate $f 9223372036854775807}] OS_INVAL
+        check_equal "file still intact" [os_read $f 3 0] "abc"
+        check_equal "size still intact" [file_size $f] 3
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-2.3 "sync validates flags before touching the file" \
+    -setup {set dir [begin_test io-2.3]; set path "$dir/sync.bin"; make_file $path "sync"} \
+    -body {
+        set f [open_rw $path]
+        foreach flags [list 0 [os_flags OS_SYNC_FULL] [os_flags OS_SYNC_DATAONLY] \
+                           [os_flags OS_SYNC_DATAONLY OS_SYNC_FULL]] {
+            check_equal "valid sync flags $flags" [os_call [list sync $f $flags]] OS_OK
+        }
+        foreach flags [list 4 0x40 0x7f -1] {
+            check_equal "invalid sync flags $flags" [os_call [list sync $f $flags]] OS_INVAL
+        }
+        check_equal "content intact" [os_read $f 4 0] "sync"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- read-only handles -----------------------------------------------------
+
+test io-3.1 "read-only handle rejects every write-side operation" \
+    -setup {
+        set dir [begin_test io-3.1]
+        set path "$dir/ro.bin"
+        make_file $path "keep"
+        file attributes $path -readonly 1
+    } \
+    -body {
+        set f [open_ro $path]
+        check_equal "read works" [os_read $f 4 0] "keep"
+        check_equal "write" [os_call {write $f x 0}] OS_READONLY
+        check_equal "zero-length write" [os_call {write $f "" 0}] OS_READONLY
+        check_equal "truncate" [os_call {truncate $f 2}] OS_READONLY
+        check_equal "sync full" [os_call {sync $f [os_flags OS_SYNC_FULL]}] OS_READONLY
+        check_equal "sync dataonly" [os_call {sync $f [os_flags OS_SYNC_DATAONLY]}] OS_READONLY
+        check_equal "sync 0" [os_call {sync $f 0}] OS_READONLY
+        check_equal "preallocate" [os_call {preallocate $f 4096}] OS_READONLY
+        check_equal "size unchanged" [file_size $f] 4
+        check_equal "content unchanged" [os_read $f 4 0] "keep"
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+test io-3.2 "argument validation wins over the read-only check where specified" \
+    -setup {
+        set dir [begin_test io-3.2]
+        set path "$dir/ro_args.bin"
+        make_file $path "keep"
+        file attributes $path -readonly 1
+    } \
+    -body {
+        set f [open_ro $path]
+        # Spec 3.2: flags are validated before the writable-handle check.
+        check_equal "invalid sync flags on read-only" [os_call {sync $f 4}] OS_INVAL
+        check_equal "negative truncate on read-only" [os_call {truncate $f -1}] OS_INVAL
+        check_equal "negative preallocate on read-only" [os_call {preallocate $f -1}] OS_INVAL
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+# --- truncate --------------------------------------------------------------
+
+test io-4.1 "truncate shrinks and grows with zero fill" \
+    -setup {set dir [begin_test io-4.1]; set path "$dir/trunc.bin"; make_file $path "0123456789"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "shrink" [os_call {truncate $f 4}] OS_OK
+        check_equal "size after shrink" [file_size $f] 4
+        check_equal "kept prefix" [os_read $f 10 0] "0123"
+        check_equal "tail is EOF" [os_read $f 1 4] ""
+        check_equal "grow" [os_call {truncate $f 8}] OS_OK
+        check_equal "size after grow" [file_size $f] 8
+        check_equal "grown area is zero-filled" [os_read $f 8 0 -hex] "3031323300000000"
+        check_equal "write into grown area" [write $f "Z" 7] 1
+        check_equal "content after write" [os_read $f 8 0 -hex] "303132330000005a"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-4.2 "truncate to zero and truncate to current size" \
+    -setup {set dir [begin_test io-4.2]; set path "$dir/trunc0.bin"; make_file $path "abc"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "same size is a no-op" [os_call {truncate $f 3}] OS_OK
+        check_equal "content unchanged" [os_read $f 3 0] "abc"
+        check_equal "truncate to zero" [os_call {truncate $f 0}] OS_OK
+        check_equal "size zero" [file_size $f] 0
+        check_equal "read empty" [os_read $f 1 0] ""
+        check_equal "write after zero" [write $f "new" 0] 3
+        check_equal "new content" [os_read $f 3 0] "new"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- sync ------------------------------------------------------------------
+
+test io-5.1 "sync persists data for a new handle" \
+    -setup {set dir [begin_test io-5.1]; set path "$dir/persist.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "write" [write $f "persist" 0] 7
+        check_equal "full sync" [os_call {sync $f [os_flags OS_SYNC_FULL]}] OS_OK
+        check_equal "data only sync" [os_call {sync $f [os_flags OS_SYNC_DATAONLY]}] OS_OK
+        check_equal "close" [os_call {os_close $f}] OS_OK
+        set g [open_ro $path]
+        check_equal "reopened content" [os_read $g 7 0] "persist"
+        check_equal "reopened size" [file_size $g] 7
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- closed handles --------------------------------------------------------
+
+test io-6.1 "closed handle rejects all valid operations with OS_ERROR" \
+    -setup {set dir [begin_test io-6.1]; set path "$dir/closed.bin"} \
+    -body {
+        set f [create_rw $path]
+        check_equal "write before close" [write $f "abc" 0] 3
+        check_equal "first close" [os_call {os_close $f}] OS_OK
+        check_equal "second close" [os_call {os_close $f}] OS_OK
+        check_equal "closed read" [os_call {os_read $f 1 0}] OS_ERROR
+        check_equal "closed write" [os_call {write $f x 0}] OS_ERROR
+        check_equal "closed truncate" [os_call {truncate $f 0}] OS_ERROR
+        check_equal "closed sync" [os_call {sync $f 0}] OS_ERROR
+        check_equal "closed file_size" [os_call {file_size $f}] OS_ERROR
+        check_equal "closed file_info" [os_call {file_info $f}] OS_ERROR
+        check_equal "closed lock" [os_call {lock $f $::os::OS_LOCK_SHARED}] OS_ERROR
+        check_equal "closed unlock" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_ERROR
+        check_equal "closed preallocate" [os_call {preallocate $f 16}] OS_ERROR
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-6.2 "a closed handle can be reopened through the vfs" \
+    -setup {set dir [begin_test io-6.2]; set path "$dir/reopen.bin"; make_file $path "orig"} \
+    -body {
+        set f [create_rw $path]
+        write $f "changed" 0
+        os_close $f
+        set out_flags [os_open [default_vfs] $path $f $::os::OS_OPEN_READONLY]
+        check_equal "reopen flags" $out_flags $::os::OS_OPEN_READONLY
+        check_equal "reopened content" [os_read $f 7 0] "changed"
+        check_equal "reopened handle is read-only" [os_call {write $f x 0}] OS_READONLY
+        check_equal "close reopened" [os_call {os_close $f}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- file_info -------------------------------------------------------------
+
+test io-7.1 "file_info reports the documented fields and tracks size" \
+    -setup {set dir [begin_test io-7.1]; set path "$dir/info.bin"} \
+    -body {
+        set f [create_rw $path]
+        set info [file_info $f]
+        check_equal "field names" [lsort [dict keys $info]] {is_dir is_readonly mtime_ms size}
+        check_equal "initial size" [dict get $info size] 0
+        check_equal "not a directory" [dict get $info is_dir] 0
+        check_equal "writable" [dict get $info is_readonly] 0
+        check_true "mtime is a wide timestamp" {[dict get $info mtime_ms] > 1000000000000}
+        write $f "hello" 0
+        check_equal "size after write" [dict get [file_info $f] size] 5
+        truncate $f 2
+        check_equal "size after truncate" [dict get [file_info $f] size] 2
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-7.2 "file_info mtime_ms matches a timestamp set through twapi" \
+    -setup {
+        set dir [begin_test io-7.2]
+        set path "$dir/mtime.bin"
+        make_file $path "x"
+    } \
+    -body {
+        set stamp 1577934245678
+        set filetime [expr {$stamp * 10000 + 116444736000000000}]
+        twapi::set_file_times $path -mtime $filetime
+        set f [open_ro $path]
+        check_equal "mtime via handle" [dict get [file_info $f] mtime_ms] $stamp
+        check_equal "mtime via path_info" [dict get [path_info [default_vfs] $path] mtime_ms] $stamp
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-7.3 "file_info reports a pre-1970 timestamp as a negative epoch time" \
+    -setup {
+        set dir [begin_test io-7.3]
+        set path "$dir/mtime_negative.bin"
+        make_file $path "x"
+    } \
+    -body {
+        set neg_stamp -500
+        set filetime [expr {$neg_stamp * 10000 + 116444736000000000}]
+        twapi::set_file_times $path -mtime $filetime
+        set info [path_info [default_vfs] $path]
+        check_equal "pre-epoch mtime" [dict get $info mtime_ms] $neg_stamp
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-7.4 "file_info reports a far-future timestamp" \
+    -setup {
+        set dir [begin_test io-7.4]
+        set path "$dir/mtime_future.bin"
+        make_file $path "x"
+    } \
+    -body {
+        set future_stamp 4102444800000
+        set filetime [expr {$future_stamp * 10000 + 116444736000000000}]
+        twapi::set_file_times $path -mtime $filetime
+        set info [path_info [default_vfs] $path]
+        check_equal "far-future mtime" [dict get $info mtime_ms] $future_stamp
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-7.5 "file_info is_readonly follows the write permission" \
+    -setup {set dir [begin_test io-7.5]; set path "$dir/ro_info.bin"; make_file $path "data"} \
+    -body {
+        set f [open_ro $path]
+        check_equal "writable before attribute" [dict get [file_info $f] is_readonly] 0
+        os_close $f
+        file attributes $path -readonly 1
+        set f [open_ro $path]
+        check_equal "read-only after attribute" [dict get [file_info $f] is_readonly] 1
+        os_close $f
+        file attributes $path -readonly 0
+        set f [open_rw $path]
+        check_equal "writable after attribute cleared" [dict get [file_info $f] is_readonly] 0
+        ok
+    } \
+    -cleanup {
+        catch {file attributes $path -readonly 0}
+        end_test
+    } \
+    -result ok
+
+# --- preallocate -----------------------------------------------------------
+
+test io-8.1 "preallocate below current size is a no-op" \
+    -setup {set dir [begin_test io-8.1]; set path "$dir/pre_noop.bin"; make_file $path "abcdef"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "preallocate 0" [os_call {preallocate $f 0}] OS_OK
+        check_equal "preallocate 3" [os_call {preallocate $f 3}] OS_OK
+        check_equal "preallocate exact size" [os_call {preallocate $f 6}] OS_OK
+        check_equal "size unchanged" [file_size $f] 6
+        check_equal "data unchanged" [os_read $f 6 0] "abcdef"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-8.2 "preallocate growth preserves data and usable size" \
+    -setup {set dir [begin_test io-8.2]; set path "$dir/pre_grow.bin"; make_file $path "abcdef"} \
+    -body {
+        set f [open_rw $path]
+        set rc [os_call {preallocate $f 65536}]
+        # Reservation itself may be unsupported, but the file stays usable.
+        check_in "preallocate result" $rc {OS_OK OS_ERROR}
+        check_equal "logical size unchanged" [file_size $f] 6
+        check_equal "existing data unchanged" [os_read $f 6 0] "abcdef"
+        check_equal "write into reserved file" [write $f "xyz" 4096] 3
+        check_equal "size after write" [file_size $f] 4099
+        check_equal "read back" [os_read $f 3 4096] "xyz"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-8.3 "preallocate on a closed handle is a state error" \
+    -setup {set dir [begin_test io-8.3]; set path "$dir/pre_closed.bin"; make_file $path "x"} \
+    -body {
+        set f [open_rw $path]
+        os_close $f
+        check_equal "preallocate after close" [os_call {preallocate $f 16}] OS_ERROR
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- multiple handles and external interference ---------------------------
+
+test io-9.1 "two handles see each other's writes and truncates" \
+    -setup {set dir [begin_test io-9.1]; set path "$dir/shared.bin"; make_file $path "abc"} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        write $a "hello" 0
+        check_equal "b sees a's write" [os_read $b 5 0] "hello"
+        check_equal "b sees size" [file_size $b] 5
+        truncate $b 3
+        check_equal "a sees b's truncate" [file_size $a] 3
+        check_equal "a sees truncated content" [os_read $a 3 0] "hel"
+        write $b "!" 1
+        check_equal "a sees b's overwrite" [os_read $a 3 0] "h!l"
+        os_close $a
+        check_equal "b survives a's close" [os_read $b 3 0] "h!l"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-9.2 "removing an open file leaves the handle usable" \
+    -setup {set dir [begin_test io-9.2]; set path "$dir/unlink_open.bin"; make_file $path "hello"} \
+    -body {
+        set f [open_rw $path]
+        check_equal "remove while open" [os_call {remove [default_vfs] $path 0}] OS_OK
+        check_equal "path is gone" [file exists $path] 0
+        check_equal "handle still reads" [os_read $f 5 0] "hello"
+        check_equal "handle still writes" [write $f "MORE" 5] 4
+        check_equal "handle still reports size" [file_size $f] 9
+        check_equal "path still gone after write" [file exists $path] 0
+        os_close $f
+        check_equal "path gone after close" [file exists $path] 0
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-9.3 "a twapi handle with no sharing blocks open and remove" \
+    -setup {set dir [begin_test io-9.3]; set path "$dir/exclusive.bin"; make_file $path "hello"} \
+    -body {
+        set h [twapi::create_file $path -access {generic_read generic_write} \
+                   -share {} -createdisposition open_existing]
+        try {
+            set f [alloc_handle]
+            set rc [os_call {os_open [default_vfs] $path $f [os_flags OS_OPEN_READWRITE]}]
+            check_in "open while share-none handle exists" $rc {OS_CANTOPEN OS_PERM OS_BUSY}
+            check_equal "failed open leaves handle closed" [os_call {os_read $f 1 0}] OS_ERROR
+            check_equal "metadata still readable" [dict get [path_info [default_vfs] $path] size] 5
+            set rrc [os_call {remove [default_vfs] $path 0}]
+            check_in "remove while share-none handle exists" $rrc {OS_CANTOPEN OS_PERM OS_BUSY OS_ERROR}
+            check_equal "file still exists" [file exists $path] 1
+        } finally {
+            twapi::close_handle $h
+        }
+        set f [open_rw $path]
+        check_equal "open succeeds after twapi handle closes" [os_read $f 5 0] "hello"
+        os_close $f
+        check_equal "remove succeeds after twapi handle closes" [os_call {remove [default_vfs] $path 0}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test io-9.4 "a read-sharing twapi handle allows VFS read opens only" \
+    -setup {set dir [begin_test io-9.4]; set path "$dir/share_read.bin"; make_file $path "hello"} \
+    -body {
+        set h [twapi::create_file $path -access {generic_read} \
+                   -share {read} -createdisposition open_existing]
+        try {
+            set f [alloc_handle]
+            set rc [os_call {os_open [default_vfs] $path $f [os_flags OS_OPEN_READWRITE]}]
+            check_in "write open blocked by read-only share" $rc {OS_CANTOPEN OS_PERM OS_BUSY}
+            set ro [alloc_handle]
+            check_equal "read open allowed by read share" \
+                [os_call {os_open [default_vfs] $path $ro [os_flags OS_OPEN_READONLY]}] OS_OK
+            check_equal "read through shared handle" [os_read $ro 5 0] "hello"
+            os_close $ro
+        } finally {
+            twapi::close_handle $h
+        }
+        set f [open_rw $path]
+        check_equal "write open works after close" [write $f "!" 0] 1
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+tcltest::cleanupTests

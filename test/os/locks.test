@@ -1,0 +1,526 @@
+# locks.test - file lock ladder, lock lifecycle, cross-process contention,
+# and the portable lock byte layout (spec sections 3.5, 3.6, 5.lock/unlock).
+
+package require tcltest
+source [file join [file dirname [file normalize [info script]]] support.tcl]
+
+# --- single-handle ladder -------------------------------------------------
+
+test locks-1.1 "full ladder on an empty lock file does not grow it" \
+    -setup {set dir [begin_test locks-1.1]; set path "$dir/empty.lock"; make_file $path ""} \
+    -body {
+        set f [open_rw $path]
+        check_equal "size before" [file_size $f] 0
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "lock level $level" [os_call [list lock $f $level]] OS_OK
+            check_equal "size after lock $level" [file_size $f] 0
+        }
+        check_equal "unlock all" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "unlock all again" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "size after unlock" [file_size $f] 0
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-1.2 "read-only handle can lock and unlock the full ladder" \
+    -setup {set dir [begin_test locks-1.2]; set path "$dir/ro.lock"; make_file $path "payload"} \
+    -body {
+        set f [open_ro $path]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "lock level $level" [os_call [list lock $f $level]] OS_OK
+        }
+        check_equal "content unchanged" [os_read $f 7 0] "payload"
+        check_equal "size unchanged" [file_size $f] 7
+        check_equal "unlock" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-2.1 "skipping a ladder level is OS_ERROR and preserves state" \
+    -setup {set dir [begin_test locks-2.1]; set path "$dir/skip.lock"; make_file $path ""} \
+    -body {
+        set f [open_rw $path]
+        foreach level [list $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "skip from NONE to $level" [os_call [list lock $f $level]] OS_ERROR
+        }
+        check_equal "state is still NONE: SHARED works" [os_call {lock $f $::os::OS_LOCK_SHARED}] OS_OK
+        foreach level [list $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "skip from SHARED to $level" [os_call [list lock $f $level]] OS_ERROR
+        }
+        check_equal "state is still SHARED: RESERVED works" [os_call {lock $f $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "skip from RESERVED to EXCLUSIVE" [os_call {lock $f $::os::OS_LOCK_EXCLUSIVE}] OS_ERROR
+        check_equal "state is still RESERVED: PENDING works" [os_call {lock $f $::os::OS_LOCK_PENDING}] OS_OK
+        check_equal "unlock" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-2.2 "failed upgrade keeps PENDING and continues to block readers" \
+    -setup {set dir [begin_test locks-2.2]; set path "$dir/pending.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        set c [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $b $::os::OS_LOCK_SHARED
+        check_equal "a RESERVED" [os_call {lock $a $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "a PENDING" [os_call {lock $a $::os::OS_LOCK_PENDING}] OS_OK
+        check_equal "a EXCLUSIVE blocked by b" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "c SHARED blocked by a's pending" [os_call {lock $c $::os::OS_LOCK_SHARED}] OS_BUSY
+        check_equal "a downgrades to RESERVED" [os_call {unlock $a $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "c SHARED now allowed" [os_call {lock $c $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "b RESERVED blocked by a" [os_call {lock $b $::os::OS_LOCK_RESERVED}] OS_BUSY
+        check_equal "b releases SHARED" [os_call {unlock $b $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "a PENDING again" [os_call {lock $a $::os::OS_LOCK_PENDING}] OS_OK
+        check_equal "a EXCLUSIVE still blocked by c" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "c releases SHARED" [os_call {unlock $c $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "a EXCLUSIVE succeeds" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        check_equal "cleanup" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-3.1 "duplicate and lower lock requests are no-ops, not ref-counted" \
+    -setup {set dir [begin_test locks-3.1]; set path "$dir/refcount.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        check_equal "a SHARED" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "a SHARED again" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        lock $b $::os::OS_LOCK_SHARED
+        lock $b $::os::OS_LOCK_RESERVED
+        lock $b $::os::OS_LOCK_PENDING
+        check_equal "b EXCLUSIVE blocked by a" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "a unlock SHARED is no-op" [os_call {unlock $a $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "a still holds SHARED" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "a unlock NONE" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "b EXCLUSIVE now succeeds" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        check_equal "b lock SHARED is a no-op above EXCLUSIVE" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_OK
+        set c [open_rw $path]
+        check_equal "b is still EXCLUSIVE for c" [os_call {lock $c $::os::OS_LOCK_SHARED}] OS_BUSY
+        check_equal "b unlock NONE" [os_call {unlock $b $::os::OS_LOCK_NONE}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-4.1 "unlock(level) downgrades and releases every level above" \
+    -setup {set dir [begin_test locks-4.1]; set path "$dir/downgrade.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+
+        # EXCLUSIVE -> PENDING keeps PENDING (and blocks new readers).
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        lock $a $::os::OS_LOCK_EXCLUSIVE
+        check_equal "downgrade to PENDING" [os_call {unlock $a $::os::OS_LOCK_PENDING}] OS_OK
+        check_equal "PENDING blocks SHARED" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_BUSY
+        check_equal "downgrade to RESERVED releases PENDING" [os_call {unlock $a $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "b SHARED now allowed" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "a still holds RESERVED" [os_call {lock $b $::os::OS_LOCK_RESERVED}] OS_BUSY
+        check_equal "a releases SHARED too" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "b RESERVED now allowed" [os_call {lock $b $::os::OS_LOCK_RESERVED}] OS_OK
+        unlock $b $::os::OS_LOCK_NONE
+
+        # EXCLUSIVE -> RESERVED jumps over PENDING.
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        lock $a $::os::OS_LOCK_EXCLUSIVE
+        check_equal "downgrade to RESERVED" [os_call {unlock $a $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "b SHARED allowed after pending dropped" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "b RESERVED still blocked" [os_call {lock $b $::os::OS_LOCK_RESERVED}] OS_BUSY
+        unlock $b $::os::OS_LOCK_NONE
+        unlock $a $::os::OS_LOCK_NONE
+
+        # EXCLUSIVE -> SHARED releases PENDING and RESERVED.
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        lock $a $::os::OS_LOCK_EXCLUSIVE
+        check_equal "downgrade to SHARED" [os_call {unlock $a $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "b SHARED allowed" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "b RESERVED allowed" [os_call {lock $b $::os::OS_LOCK_RESERVED}] OS_OK
+        check_equal "b PENDING allowed" [os_call {lock $b $::os::OS_LOCK_PENDING}] OS_OK
+        check_equal "b EXCLUSIVE blocked by a's SHARED" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "a releases SHARED" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "b EXCLUSIVE succeeds" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        unlock $b $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-4.2 "unlock at or above the held level is a no-op" \
+    -setup {set dir [begin_test locks-4.2]; set path "$dir/noop_unlock.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        foreach level [list $::os::OS_LOCK_NONE $::os::OS_LOCK_SHARED \
+                            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING \
+                            $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "unlock $level while NONE" [os_call [list unlock $a $level]] OS_OK
+        }
+        lock $a $::os::OS_LOCK_SHARED
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "unlock $level while SHARED" [os_call [list unlock $a $level]] OS_OK
+        }
+        lock $b $::os::OS_LOCK_SHARED
+        lock $b $::os::OS_LOCK_RESERVED
+        lock $b $::os::OS_LOCK_PENDING
+        check_equal "a still holds SHARED" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        unlock $b $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-5.1 "invalid lock and unlock levels are OS_INVAL and preserve state" \
+    -setup {set dir [begin_test locks-5.1]; set path "$dir/invalid.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        set invalid_levels [list 0 102 108 999 -1 $::os::OS_LOCK_NONE]
+        foreach level $invalid_levels {
+            check_equal "lock invalid $level" [os_call [list lock $a $level]] OS_INVAL
+        }
+        lock $a $::os::OS_LOCK_SHARED
+        foreach level [list 0 102 108 999 -1] {
+            check_equal "lock invalid $level while held" [os_call [list lock $a $level]] OS_INVAL
+            check_equal "unlock invalid $level while held" [os_call [list unlock $a $level]] OS_INVAL
+        }
+        lock $b $::os::OS_LOCK_SHARED
+        lock $b $::os::OS_LOCK_RESERVED
+        lock $b $::os::OS_LOCK_PENDING
+        check_equal "a still holds SHARED after invalid calls" [os_call {lock $b $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        unlock $b $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-6.1 "close drops held locks and resets the ladder for reopen" \
+    -setup {set dir [begin_test locks-6.1]; set path "$dir/close.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        lock $a $::os::OS_LOCK_EXCLUSIVE
+        check_equal "close locked handle" [os_call {os_close $a}] OS_OK
+        check_equal "closed lock" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_ERROR
+        check_equal "closed unlock" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_ERROR
+        check_equal "close idempotent" [os_call {os_close $a}] OS_OK
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "probe b after a closed, level $level" [os_call [list lock $b $level]] OS_OK
+        }
+        check_equal "release b" [os_call {unlock $b $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "reopen a" [os_call {os_open [default_vfs] $path $a [os_flags OS_OPEN_READWRITE]}] OS_OK
+        check_equal "reopened a starts at NONE" [os_call {lock $a $::os::OS_LOCK_RESERVED}] OS_ERROR
+        check_equal "reopened a ladder works" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        unlock $a $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-6.2 "closing one handle does not release another handle's lock" \
+    -setup {set dir [begin_test locks-6.2]; set path "$dir/independent.lock"; make_file $path ""} \
+    -body {
+        set a [open_rw $path]
+        set b [open_rw $path]
+        set c [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $b $::os::OS_LOCK_SHARED
+        lock $c $::os::OS_LOCK_SHARED
+        check_equal "close c" [os_call {os_close $c}] OS_OK
+        check_equal "a releases" [os_call {unlock $a $::os::OS_LOCK_NONE}] OS_OK
+        set d [open_rw $path]
+        lock $d $::os::OS_LOCK_SHARED
+        lock $d $::os::OS_LOCK_RESERVED
+        lock $d $::os::OS_LOCK_PENDING
+        check_equal "b's SHARED still blocks d" [os_call {lock $d $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "b releases" [os_call {unlock $b $::os::OS_LOCK_NONE}] OS_OK
+        check_equal "d EXCLUSIVE succeeds" [os_call {lock $d $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        unlock $d $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- lock files with content ----------------------------------------------
+
+test locks-7.1 "locking a non-empty file beyond EOF preserves content and size" \
+    -setup {set dir [begin_test locks-7.1]; set path "$dir/content.lock"; make_file $path "payload"} \
+    -body {
+        set f [open_rw $path]
+        lock $f $::os::OS_LOCK_SHARED
+        lock $f $::os::OS_LOCK_RESERVED
+        lock $f $::os::OS_LOCK_PENDING
+        lock $f $::os::OS_LOCK_EXCLUSIVE
+        check_equal "size unchanged" [file_size $f] 7
+        check_equal "content unchanged" [os_read $f 7 0] "payload"
+        check_equal "write while locked" [write $f "XY" 7] 2
+        check_equal "size after write" [file_size $f] 9
+        unlock $f $::os::OS_LOCK_NONE
+        check_equal "content after unlock" [os_read $f 9 0] "payloadXY"
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- cross-process contention with twapi-spawned children -----------------
+
+test locks-8.1 "child cannot take SHARED while parent holds EXCLUSIVE" \
+    -setup {set dir [begin_test locks-8.1]; set path "$dir/xproc.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set a [open_rw $path]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            lock $a $level
+        }
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED]]
+        check_equal "child SHARED while parent EXCLUSIVE" \
+            [dict get $result $::os::OS_LOCK_SHARED] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE]]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "child ladder after parent unlock, level $level" \
+                [dict get $result $level] OS_OK
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.2 "parent PENDING blocks a new SHARED lock in another process" \
+    -setup {set dir [begin_test locks-8.2]; set path "$dir/pending_xproc.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set a [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED]]
+        check_equal "child SHARED while parent PENDING" \
+            [dict get $result $::os::OS_LOCK_SHARED] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE]]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "child after pending released, level $level" \
+                [dict get $result $level] OS_OK
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.3 "parent SHARED allows child readers but blocks child EXCLUSIVE" \
+    -setup {set dir [begin_test locks-8.3]; set path "$dir/shared_xproc.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set a [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE]]
+        check_equal "child SHARED" [dict get $result $::os::OS_LOCK_SHARED] OS_OK
+        check_equal "child RESERVED" [dict get $result $::os::OS_LOCK_RESERVED] OS_OK
+        check_equal "child PENDING" [dict get $result $::os::OS_LOCK_PENDING] OS_OK
+        check_equal "child EXCLUSIVE" [dict get $result $::os::OS_LOCK_EXCLUSIVE] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE]]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "child alone, level $level" [dict get $result $level] OS_OK
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.4 "parent RESERVED allows child SHARED but blocks child RESERVED" \
+    -setup {set dir [begin_test locks-8.4]; set path "$dir/reserved_xproc.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set a [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED]]
+        check_equal "child SHARED alongside parent RESERVED" \
+            [dict get $result $::os::OS_LOCK_SHARED] OS_OK
+        set result [run_lock_probe $dir $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING]]
+        check_equal "child SHARED step" [dict get $result $::os::OS_LOCK_SHARED] OS_OK
+        check_equal "child RESERVED step" [dict get $result $::os::OS_LOCK_RESERVED] OS_BUSY
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.5 "child SHARED blocks parent upgrade until the child stops" \
+    -setup {set dir [begin_test locks-8.5]; set path "$dir/child_shared.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set child [spawn_lock_child $dir hold $abs [list $::os::OS_LOCK_SHARED]]
+        wait_lock_ready $child
+        set result [read_lock_result $child]
+        check_equal "child acquired SHARED" [dict get $result $::os::OS_LOCK_SHARED] OS_OK
+
+        set a [open_rw $path]
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        check_equal "parent EXCLUSIVE blocked by child" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        check_equal "child stops cleanly" [stop_lock_child $child] 0
+        check_equal "parent EXCLUSIVE after child stops" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        unlock $a $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.6 "killing an EXCLUSIVE child releases its locks" \
+    -setup {set dir [begin_test locks-8.6]; set path "$dir/kill_excl.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set child [spawn_lock_child $dir hold $abs [list $::os::OS_LOCK_SHARED \
+            $::os::OS_LOCK_RESERVED $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE]]
+        wait_lock_ready $child
+        set result [read_lock_result $child]
+        check_equal "child EXCLUSIVE" [dict get $result $::os::OS_LOCK_EXCLUSIVE] OS_OK
+
+        set a [open_rw $path]
+        check_equal "parent SHARED blocked by child" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_BUSY
+        check_equal "child SHARED blocked by parent (sanity)" [file_size $a] 0
+        kill_child [dict get $child pid]
+
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "parent lock after kill, level $level" [os_call [list lock $a $level]] OS_OK
+        }
+        check_equal "lock file size after kill" [file_size $a] 0
+        unlock $a $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-8.7 "killing a SHARED child keeps the parent's SHARED lock" \
+    -setup {set dir [begin_test locks-8.7]; set path "$dir/kill_shared.lock"; make_file $path ""} \
+    -body {
+        set abs [file normalize $path]
+        set a [open_rw $path]
+        set child [spawn_lock_child $dir hold $abs [list $::os::OS_LOCK_SHARED]]
+        wait_lock_ready $child
+        lock $a $::os::OS_LOCK_SHARED
+        lock $a $::os::OS_LOCK_RESERVED
+        lock $a $::os::OS_LOCK_PENDING
+        check_equal "parent blocked while child shares" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_BUSY
+        kill_child [dict get $child pid]
+        check_equal "parent EXCLUSIVE after child killed" [os_call {lock $a $::os::OS_LOCK_EXCLUSIVE}] OS_OK
+        set b [open_rw $path]
+        check_equal "second handle still blocked" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        check_equal "second handle allowed after parent unlock" [os_call {lock $b $::os::OS_LOCK_SHARED}] OS_OK
+        unlock $b $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+# --- portable lock byte layout (external locks via .NET FileStream.Lock) --
+
+test locks-9.1 "an external lock on PENDING_BYTE blocks SHARED" \
+    -constraints powershell \
+    -setup {set dir [begin_test locks-9.1]; set path "$dir/pending_byte.lock"; make_file $path ""} \
+    -body {
+        set child [spawn_external_lock $dir [file normalize $path] $::os::OS_LOCK_PENDING_BYTE]
+        set a [open_rw $path]
+        check_equal "SHARED blocked by external PENDING_BYTE lock" \
+            [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_BUSY
+        check_equal "external lock holder stops" [stop_external_lock $child] 0
+        check_equal "SHARED allowed after external lock released" \
+            [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        unlock $a $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-9.2 "an external lock on RESERVED_BYTE blocks RESERVED but not SHARED" \
+    -constraints powershell \
+    -setup {set dir [begin_test locks-9.2]; set path "$dir/reserved_byte.lock"; make_file $path ""} \
+    -body {
+        set child [spawn_external_lock $dir [file normalize $path] $::os::OS_LOCK_RESERVED_BYTE]
+        set a [open_rw $path]
+        check_equal "SHARED allowed" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "RESERVED blocked by external RESERVED_BYTE lock" \
+            [os_call {lock $a $::os::OS_LOCK_RESERVED}] OS_BUSY
+        unlock $a $::os::OS_LOCK_NONE
+        check_equal "external lock holder stops" [stop_external_lock $child] 0
+        check_equal "SHARED allowed after release" [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_OK
+        check_equal "RESERVED allowed after release" [os_call {lock $a $::os::OS_LOCK_RESERVED}] OS_OK
+        unlock $a $::os::OS_LOCK_NONE
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-9.3 "the SHARED region covers first through last byte" \
+    -constraints powershell \
+    -setup {set dir [begin_test locks-9.3]; set path "$dir/shared_region.lock"; make_file $path ""} \
+    -body {
+        set shared_first $::os::OS_LOCK_SHARED_FIRST
+        set shared_last [expr {$::os::OS_LOCK_SHARED_FIRST + $::os::OS_LOCK_SHARED_SIZE - 1}]
+        foreach offset [list $shared_first $shared_last] {
+            set child [spawn_external_lock $dir [file normalize $path] $offset]
+            set a [open_rw $path]
+            check_equal "SHARED blocked by external lock at $offset" \
+                [os_call {lock $a $::os::OS_LOCK_SHARED}] OS_BUSY
+            check_equal "external lock at $offset stops" [stop_external_lock $child] 0
+            os_close $a
+        }
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test locks-9.4 "one byte past the SHARED region does not conflict" \
+    -constraints powershell \
+    -setup {set dir [begin_test locks-9.4]; set path "$dir/after_shared.lock"; make_file $path ""} \
+    -body {
+        set after_region [expr {$::os::OS_LOCK_SHARED_FIRST + $::os::OS_LOCK_SHARED_SIZE}]
+        set child [spawn_external_lock $dir [file normalize $path] $after_region]
+        set a [open_rw $path]
+        foreach level [list $::os::OS_LOCK_SHARED $::os::OS_LOCK_RESERVED \
+                            $::os::OS_LOCK_PENDING $::os::OS_LOCK_EXCLUSIVE] {
+            check_equal "lock outside shared region may use level $level" \
+                [os_call [list lock $a $level]] OS_OK
+        }
+        unlock $a $::os::OS_LOCK_NONE
+        check_equal "external lock holder stops" [stop_external_lock $child] 0
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+tcltest::cleanupTests

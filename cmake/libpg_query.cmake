@@ -25,6 +25,25 @@ if(NOT EXISTS "${_pg_query_root}/src/pg_query.c")
   message(FATAL_ERROR "libpg_query source was not populated correctly: ${_pg_query_root}")
 endif()
 
+# clang-cl defines _MSC_VER but uses a conforming preprocessor, so PostgreSQL's
+# legacy-MSVC VA_ARGS_NARGS() branch breaks. Use the standard branch there.
+if(MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+  set(_rgdb_pg_c_h "${_pg_query_root}/src/postgres/include/c.h")
+  file(READ "${_rgdb_pg_c_h}" _rgdb_pg_c_h_text)
+  set(_rgdb_pg_c_h_patched "${_rgdb_pg_c_h_text}")
+  string(REPLACE
+    "#ifdef _MSC_VER\r\n#define EXPAND(args) args"
+    "#if defined(_MSC_VER) && !defined(__clang__)\r\n#define EXPAND(args) args"
+    _rgdb_pg_c_h_patched "${_rgdb_pg_c_h_patched}")
+  string(REPLACE
+    "#ifdef _MSC_VER\n#define EXPAND(args) args"
+    "#if defined(_MSC_VER) && !defined(__clang__)\n#define EXPAND(args) args"
+    _rgdb_pg_c_h_patched "${_rgdb_pg_c_h_patched}")
+  if(NOT _rgdb_pg_c_h_patched STREQUAL _rgdb_pg_c_h_text)
+    file(WRITE "${_rgdb_pg_c_h}" "${_rgdb_pg_c_h_patched}")
+  endif()
+endif()
+
 # Upstream's Makefile.msvc globs these same source sets. It ships generated
 # PostgreSQL parser sources/headers, so no configure/make step is required.
 file(GLOB _pg_query_sources CONFIGURE_DEPENDS
@@ -63,6 +82,11 @@ if(MSVC)
   target_compile_definitions(pg_query PRIVATE _CRT_SECURE_NO_WARNINGS)
   # Do not apply rgdb's /W4 /WX settings to upstream sources.
   target_compile_options(pg_query PRIVATE /W0)
+  if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    # PostgreSQL's generic-msvc.h passes uint32_t* to Interlocked* (long*);
+    # MSVC accepts this silently, clang-cl rejects it as a pointer mismatch.
+    target_compile_options(pg_query PRIVATE -Wno-incompatible-pointer-types)
+  endif()
 elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(pg_query PRIVATE -fno-strict-aliasing -fwrapv)
 endif()

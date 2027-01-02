@@ -1,0 +1,151 @@
+# helpers.test: top-level helpers and utility methods (spec sections 1, 6.9-6.12, 7).
+
+package require tcltest
+source [file join [file dirname [file normalize [info script]]] support.tcl]
+
+# --- os_default_vfs / os_alloc_file ---------------------------------------
+
+test helpers-1.1 "default vfs is usable through every returned token" \
+    -setup {set dir [begin_test helpers-1.1]; make_file "$dir/file.bin" "abc"} \
+    -body {
+        set v1 [os_default_vfs]
+        set v2 [os_default_vfs]
+        set info1 [path_info $v1 "$dir/file.bin"]
+        set info2 [path_info $v2 "$dir/file.bin"]
+        check_equal "vfs token 1 size" [dict get $info1 size] 3
+        check_equal "vfs token 2 size" [dict get $info2 size] 3
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test helpers-1.2 "fresh handle is a safe closed handle" \
+    -body {
+        set f [alloc_handle]
+        check_equal "read on fresh" [os_call {os_read $f 1 0}] OS_ERROR
+        check_equal "write on fresh" [os_call {write $f x 0}] OS_ERROR
+        check_equal "truncate on fresh" [os_call {truncate $f 0}] OS_ERROR
+        check_equal "sync on fresh" [os_call {sync $f 0}] OS_ERROR
+        check_equal "file_size on fresh" [os_call {file_size $f}] OS_ERROR
+        check_equal "file_info on fresh" [os_call {file_info $f}] OS_ERROR
+        check_equal "lock on fresh" [os_call {lock $f $::os::OS_LOCK_SHARED}] OS_ERROR
+        check_equal "unlock on fresh" [os_call {unlock $f $::os::OS_LOCK_NONE}] OS_ERROR
+        check_equal "preallocate on fresh" [os_call {preallocate $f 16}] OS_ERROR
+        check_equal "first close" [os_call {os_close $f}] OS_OK
+        check_equal "second close" [os_call {os_close $f}] OS_OK
+        ok
+    } \
+    -result ok
+
+test helpers-1.3 "failed open leaves the handle closed and reusable" \
+    -setup {set dir [begin_test helpers-1.3]} \
+    -body {
+        set f [alloc_handle]
+        check_equal "open missing" [os_call {os_open [default_vfs] "$dir/missing" $f $::os::OS_OPEN_READONLY}] OS_NOTFOUND
+        check_equal "read after failed open" [os_call {os_read $f 1 0}] OS_ERROR
+        check_equal "lock after failed open" [os_call {lock $f $::os::OS_LOCK_SHARED}] OS_ERROR
+        check_equal "close after failed open" [os_call {os_close $f}] OS_OK
+        check_equal "reuse handle" [os_call {os_open [default_vfs] "$dir/ok.bin" $f [os_flags OS_OPEN_CREATE OS_OPEN_READWRITE]}] OS_OK
+        check_equal "write through reused handle" [write $f data 0] 4
+        check_equal "close reused handle" [os_call {os_close $f}] OS_OK
+        ok
+    } \
+    -cleanup {end_test} \
+    -result ok
+
+test helpers-1.4 "os_free_file releases a closed handle" \
+    -body {
+        set f [alloc_handle]
+        check_equal "free closed handle" [os_call {os_free_file $f}] OS_OK
+        # The bridge no longer knows the token; using it is a bridge error,
+        # not a VFS call.
+        check_equal "double free is rejected by the bridge" [os_call {os_free_file $f}] INVALID_HANDLE
+        ok
+    } \
+    -result ok
+
+# --- randomness ------------------------------------------------------------
+
+test helpers-2.1 "randomness fills the requested byte count" \
+    -body {
+        set v [default_vfs]
+        check_equal "zero bytes" [randomness $v 0] ""
+        set zero_hex [binary encode hex [randomness $v 0]]
+        check_equal "zero bytes hex length" [string length $zero_hex] 0
+
+        set one [randomness $v 1]
+        check_equal "one byte length" [string length [binary encode hex $one]] 2
+
+        set a [randomness $v 64]
+        set b [randomness $v 64]
+        check_equal "64 byte length" [string length [binary encode hex $a]] 128
+        check_true "draw is not all zero" {[binary encode hex $a] ne [string repeat 00 64]}
+        check_true "two draws differ" {$a ne $b}
+
+        set big [randomness $v 1024]
+        check_equal "1024 byte length" [string length [binary encode hex $big]] 2048
+        ok
+    } \
+    -result ok
+
+test helpers-2.2 "randomness -hex returns the same number of bytes" \
+    -body {
+        set v [default_vfs]
+        set hex [randomness $v 16 -hex]
+        check_equal "hex length" [string length $hex] 32
+        check_true "hex is lowercase hex" {[regexp {^[0-9a-f]+$} $hex]}
+        check_equal "hex decodes to 16 bytes" [string length [binary decode hex $hex]] 16
+        ok
+    } \
+    -result ok
+
+test helpers-2.3 "randomness rejects negative byte counts" \
+    -body {
+        set v [default_vfs]
+        check_equal "minus one" [os_call {randomness $v -1}] OS_INVAL
+        check_equal "minus large" [os_call {randomness $v -4096}] OS_INVAL
+        ok
+    } \
+    -result ok
+
+# --- current_time_ms -------------------------------------------------------
+
+test helpers-3.1 "current_time_ms agrees with wall clock and is wide" \
+    -body {
+        set v [default_vfs]
+        set before [clock milliseconds]
+        set os_now [current_time_ms $v]
+        set after [clock milliseconds]
+        check_true "timestamp is past 2001" {$os_now > 1000000000000}
+        check_true "timestamp is close to Tcl clock" {$os_now >= $before - 2000 && $os_now <= $after + 2000}
+        set later [current_time_ms $v]
+        check_true "repeated calls do not go backwards" {$later >= $os_now}
+        ok
+    } \
+    -result ok
+
+test helpers-3.2 "sleep 0 returns immediately and negative fails" \
+    -body {
+        set v [default_vfs]
+        set start [current_time_ms $v]
+        check_equal "sleep 0" [os_call {sleep $v 0}] OS_OK
+        set elapsed [expr {[current_time_ms $v] - $start}]
+        check_true "sleep 0 is quick" {$elapsed < 1000}
+        check_equal "sleep -1" [os_call {sleep $v -1}] OS_INVAL
+        ok
+    } \
+    -result ok
+
+test helpers-3.3 "sleep waits at least the requested time" \
+    -body {
+        set v [default_vfs]
+        set start [current_time_ms $v]
+        check_equal "sleep 80ms" [os_call {sleep $v 80000}] OS_OK
+        set elapsed [expr {[current_time_ms $v] - $start}]
+        # Allow 5 ms for millisecond rounding in the clock.
+        check_true "slept >= 75ms, got ${elapsed}ms" {$elapsed >= 75}
+        ok
+    } \
+    -result ok
+
+tcltest::cleanupTests

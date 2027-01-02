@@ -5,14 +5,36 @@ project(rgdb LANGUAGES C)
 
 option(RGDB_BUILD_TESTS "Build the rgdb test executables" ON)
 option(RGDB_ENABLE_SANITIZERS "Build with AddressSanitizer (and UBSan where supported)" ON)
+option(RGDB_BUILD_TCL "Build the rgdb Tcl 9 bridge module" OFF)
 
 include(CTest)
+
+# Copies a dynamically linked AddressSanitizer runtime next to each executable
+# so binaries also launch outside a Visual Studio / MSVC developer environment.
+set(RGDB_ASAN_RUNTIME_DLL "")
+function(rgdb_copy_asan_runtime target)
+  if(RGDB_ASAN_RUNTIME_DLL)
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${RGDB_ASAN_RUNTIME_DLL}"
+              "$<TARGET_FILE_DIR:${target}>")
+  endif()
+endfunction()
 
 if(RGDB_ENABLE_SANITIZERS)
   if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
       add_compile_options(/fsanitize=address)
       string(REGEX REPLACE "/RTC[0-9]?" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+      # MSVC's ASan runtime is an LLVM-compiler-rt DLL shipped beside cl.exe.
+      get_filename_component(_rgdb_compiler_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+      set(RGDB_ASAN_RUNTIME_DLL
+          "${_rgdb_compiler_dir}/clang_rt.asan_dynamic-x86_64.dll")
+      if(NOT EXISTS "${RGDB_ASAN_RUNTIME_DLL}")
+        message(WARNING
+          "MSVC ASan runtime not found next to cl.exe: ${RGDB_ASAN_RUNTIME_DLL}")
+        set(RGDB_ASAN_RUNTIME_DLL "")
+      endif()
     endif()
   elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
     # clang-cl ASan rejects the debug CRT (/MDd) and /RTC; use the release CRT.
@@ -26,6 +48,13 @@ if(RGDB_ENABLE_SANITIZERS)
                       OUTPUT_VARIABLE RGDB_CLANG_RESOURCE_DIR
                       OUTPUT_STRIP_TRAILING_WHITESPACE)
       set(RGDB_ASAN_LIB_DIR "${RGDB_CLANG_RESOURCE_DIR}/lib/windows")
+      set(RGDB_ASAN_RUNTIME_DLL
+          "${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+      if(NOT EXISTS "${RGDB_ASAN_RUNTIME_DLL}")
+        message(WARNING
+          "clang-cl ASan runtime not found: ${RGDB_ASAN_RUNTIME_DLL}")
+        set(RGDB_ASAN_RUNTIME_DLL "")
+      endif()
       add_link_options(
         "${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.lib"
         "/include:__asan_seh_interceptor"
@@ -79,6 +108,10 @@ include(cmake/libpg_query.cmake)
 
 add_subdirectory(src)
 
+if(RGDB_BUILD_TCL)
+  add_subdirectory(bindings/tcl)
+endif()
+
 # ---------------------------------------------------------------------------
 # Tests. Each test gets its own working directory under the build tree,
 # created at configure time, so CTest can run them in parallel without file
@@ -103,12 +136,7 @@ if(RGDB_BUILD_TESTS AND BUILD_TESTING)
   set(RGDB_TESTS test_vfs test_clock_lru test_pager_btree test_mwal test_format)
   foreach(rgdb_test IN LISTS RGDB_TESTS)
     rgdb_apply_c11_warnings(${rgdb_test})
-    if(RGDB_ASAN_LIB_DIR)
-      add_custom_command(TARGET ${rgdb_test} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${RGDB_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.dll"
-                "$<TARGET_FILE_DIR:${rgdb_test}>")
-    endif()
+    rgdb_copy_asan_runtime(${rgdb_test})
     set(rgdb_test_dir "${CMAKE_BINARY_DIR}/test-work/${rgdb_test}")
     file(MAKE_DIRECTORY "${rgdb_test_dir}")
     add_test(NAME ${rgdb_test}

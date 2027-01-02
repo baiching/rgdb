@@ -45,6 +45,7 @@ if(RGDB_HAVE_PG_QUERY)
   add_executable(rgdb "rgdb.c")
   target_link_libraries(rgdb PRIVATE storage os common rgdb_headers pg_query)
   rgdb_apply_c11_warnings(rgdb)
+  rgdb_copy_asan_runtime(rgdb)
 
   target_sources(rgdb
     PUBLIC
